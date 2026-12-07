@@ -28,7 +28,8 @@ async function bootstrap() {
   app.useLogger(app.get(Logger));
   await configureApp(app);
 
-  await app.listen(app.get(ConfigService).get('PORT'));
+  const config = app.get(ConfigService);
+  await app.listen(config.get('PORT'), config.get('HOST'));
 }
 
 void bootstrap();
