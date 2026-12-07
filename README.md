@@ -9,8 +9,8 @@ npm run start:dev    # Development with hot reload
 npm run start:prod   # Production
 npm run build        # Build
 npm run lint         # Lint & fix
-npm run test         # Unit tests
-npm run test:e2e     # E2E tests
+npm run test         # Unit tests (coverage-gated with test:cov)
+npm run test:e2e     # Builds, then runs the e2e suite (needs Postgres + S3, see below)
 ```
 
 ## Project Structure
@@ -66,9 +66,25 @@ JWT-based, cookie-only (no tokens in response bodies). `AuthModule` (`src/module
 - `POST /auth/logout` — clears both cookies. Refresh tokens aren't stored server-side (per spec), so this is the only way to end a session early.
 - `GET /auth/me` — example of a route guarded by `JwtAuthGuard`; apply it to any route that needs an authenticated user (`req.user` is `{ id, email }`).
 
-Email/OTP confirmation flows are a deliberately separate, not-yet-built follow-up — registration/login are unconditional for now.
+Registration/login email confirmation (OTP or magic link) is optional (`REGISTRATION_EMAIL_CONFIRMATION_ENABLED`, `LOGIN_EMAIL_CONFIRMATION_ENABLED`). Magic links are `GET` URLs that only render an inert page; its button `POST`s the token to the same path, so mail scanners and prefetchers cannot trigger anything.
+
+State-changing requests that carry cookies must come from an allowed origin (`CORS_ALLOWED_ORIGINS` + `APP_BASE_URL`): `CsrfGuard` checks `Origin`/`Referer` and answers 403 otherwise. Non-browser clients without cookies are unaffected.
 
 Request bodies are validated with Zod via `ZodValidationPipe` (`src/core/validation`) — apply it per-param: `@Body(new ZodValidationPipe(someSchema)) dto: SomeDto`.
+
+## Operations
+
+- **Reverse proxy:** set `TRUST_PROXY` (hop count such as `1`, `true`, or proxy IPs/CIDRs) so throttling keys on the real client IP.
+- **Throttling:** `REDIS_URL` makes counters shared across instances (docker-compose starts Redis on host port 6380); without it each instance counts alone. `/health` is never throttled; limits come from `THROTTLE_*` / `SENSITIVE_THROTTLE_*`.
+- **Logs:** JSON (pino), one line per request with `trace_id`; `Authorization`, cookies and `Set-Cookie` are redacted. The request id (also `traceId` in error bodies) is `X-Request-Id`, else the W3C `traceparent` trace id.
+- **Tracing & metrics:** `OTEL_ENABLED=true` exports OTLP traces (HTTP, Fastify, Postgres, AWS SDK) and metrics (HTTP latency, `conversion.duration`, `conversion.count`) to `OTEL_EXPORTER_OTLP_ENDPOINT`. docker-compose runs a collector (`otel/collector-config.yaml`) that prints what it receives; point its exporters at your backend.
+- **Conversion limits:** uploads are streamed and cut off at the per-format limit (`CONVERT_MAX_SIZE_*`, `IMAGE_MAX_SIZE_*`); conversions run on a bounded worker pool (`CONVERT_POOL_SIZE`, `CONVERT_QUEUE_LIMIT`, `CONVERT_WORKER_MAX_MEMORY_MB`); SVGs pass an element/attribute allowlist before rasterisation. `save=true` results go through a database outbox and are uploaded by a retrying worker (`saveState` on history rows: `PENDING` -> `SAVED`/`FAILED`).
+- **Full stack in Docker:** `docker compose --profile app up --build` (migrate + seed, then the backend).
+
+## Testing
+
+- Unit: `npm test` (Jest, no external services).
+- E2E: `npm run test:e2e` boots the real app with Fastify `inject` against real PostgreSQL and S3 (`node:test` over `dist/`, because Prisma's WASM runtime cannot load inside Jest's VM). Start `docker compose up -d postgres minio`, apply migrations (`npx prisma migrate deploy`) and export `DATABASE_URL` (and `STORAGE_*` if not the defaults); the suite seeds RBAC itself. CI runs it in the `e2e` job.
 
 ## Libraries
 
@@ -80,6 +96,9 @@ Request bodies are validated with Zod via `ZodValidationPipe` (`src/core/validat
 | Database      | PostgreSQL (`pg`, via `@prisma/adapter-pg`) |
 | File storage  | S3-compatible (`@aws-sdk/client-s3`), MinIO locally |
 | Auth          | `@nestjs/jwt` + `argon2` (password hashing) |
+| Conversion    | `piscina` worker pool, `sharp`, `fast-xml-parser` |
+| Throttling    | `@nestjs/throttler` + Redis (`@nest-lab/throttler-storage-redis`) |
+| Observability | OpenTelemetry SDK, `nestjs-pino` |
 
 ## Core Modules
 
