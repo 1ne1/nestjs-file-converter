@@ -8,19 +8,19 @@ datasource db {
 }
 
 model User {
-  id                     String                  @id @default(uuid())
-  email                  String                  @unique
-  passwordHash           String
-  displayName            String?
+  id                    String                  @id @default(uuid())
+  email                 String                  @unique
+  passwordHash          String
+  displayName           String?
   // Private object-storage key of the avatar; clients get a proxied photoUrl.
-  photoKey               String?
-  status                 UserStatus              @default(ACTIVE)
-  createdAt              DateTime                @default(now())
-  updatedAt              DateTime                @updatedAt
-  roles                  UserRole[]
-  transformationHistory  TransformationHistory[]
-  deletionJobs           UserDeletionJob[]
-  challenges             EmailChallenge[]
+  photoKey              String?
+  status                UserStatus              @default(ACTIVE)
+  createdAt             DateTime                @default(now())
+  updatedAt             DateTime                @updatedAt
+  roles                 UserRole[]
+  transformationHistory TransformationHistory[]
+  deletionJobs          UserDeletionJob[]
+  challenges            EmailChallenge[]
 
   @@index([createdAt, id])
   @@index([status])
@@ -133,8 +133,8 @@ model GrantAction {
 model UserRole {
   userId String
   roleId String
-  user   User @relation(fields: [userId], references: [id], onDelete: Cascade)
-  role   Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role   Role   @relation(fields: [roleId], references: [id], onDelete: Cascade)
 
   @@id([userId, roleId])
   @@index([roleId])
@@ -191,22 +191,51 @@ enum TransformationStatus {
 }
 
 model TransformationHistory {
-  id           String               @id @default(uuid())
-  userId       String
-  user         User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
-  type         TransformationType
-  sourceFormat String
-  targetFormat String
-  status       TransformationStatus
-  fileSize     Int
-  durationMs   Int
-  errorCode    String?
-  fileId       String?
+  id              String                 @id @default(uuid())
+  userId          String
+  user            User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type            TransformationType
+  sourceFormat    String
+  targetFormat    String
+  status          TransformationStatus
+  fileSize        Int
+  durationMs      Int
+  errorCode       String?
+  fileId          String?
   fileContentType String?
-  expiresAt    DateTime
-  createdAt    DateTime             @default(now())
+  // NONE: nothing requested; PENDING: result queued for upload; SAVED/FAILED: outcome.
+  saveState       SaveState              @default(NONE)
+  saveJob         TransformationSaveJob?
+  expiresAt       DateTime
+  createdAt       DateTime               @default(now())
 
   @@index([userId, createdAt, id])
   @@index([userId, type, status])
   @@index([expiresAt])
+}
+
+enum SaveState {
+  NONE
+  PENDING
+  SAVED
+  FAILED
+}
+
+// Outbox for `save=true`: the converted bytes are persisted in the same
+// transaction as the history row and uploaded by a retrying worker.
+model TransformationSaveJob {
+  id            String                @id @default(uuid())
+  historyId     String                @unique
+  history       TransformationHistory @relation(fields: [historyId], references: [id], onDelete: Cascade)
+  storageKey    String
+  contentType   String
+  payload       Bytes
+  status        JobStatus             @default(PENDING)
+  attempts      Int                   @default(0)
+  lockedUntil   DateTime?
+  nextAttemptAt DateTime              @default(now())
+  lastError     String?
+  createdAt     DateTime              @default(now())
+
+  @@index([status, nextAttemptAt])
 }

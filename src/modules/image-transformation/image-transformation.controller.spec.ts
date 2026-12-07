@@ -27,7 +27,15 @@ function buildRequest(
     fileResolved = true,
   } = overrides;
 
-  const file = fileResolved ? { filename, toBuffer, fields } : undefined;
+  const file = fileResolved
+    ? {
+        filename,
+        fields,
+        file: (async function* () {
+          yield await toBuffer();
+        })(),
+      }
+    : undefined;
 
   return {
     file: jest.fn().mockResolvedValue(file),
@@ -44,13 +52,14 @@ function buildReply() {
 
 describe('ImageTransformationController', () => {
   let controller: ImageTransformationController;
-  let imageConversion: { convert: jest.Mock };
+  let imageConversion: { convert: jest.Mock; getSizeLimit: jest.Mock };
   let history: { record: jest.Mock };
   let rbac: { hasPermission: jest.Mock };
 
   beforeEach(() => {
     imageConversion = {
       convert: jest.fn().mockResolvedValue(Buffer.from('jpeg-output')),
+      getSizeLimit: jest.fn().mockReturnValue(1024 * 1024),
     };
     history = { record: jest.fn().mockResolvedValue(undefined) };
     rbac = { hasPermission: jest.fn().mockResolvedValue(true) };

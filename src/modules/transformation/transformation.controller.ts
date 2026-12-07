@@ -15,7 +15,7 @@ import { JwtAuthGuard } from '@/core/auth/jwt-auth.guard';
 import type { AuthenticatedRequest } from '@/core/auth/jwt-auth.guard';
 import { ConfigService } from '@/core/config/config.service';
 import {
-  isFileTooLargeError,
+  readUploadWithLimit,
   parseOptionalMultipartField,
   parseRequiredMultipartField,
 } from '@/core/http/multipart-field';
@@ -80,18 +80,14 @@ export class TransformationController {
 
     const sourceFormat = detectFormatFromFilename(file.filename);
 
-    // Fields declared after the file part in the multipart body (e.g.
-    // targetFormat) aren't populated on file.fields until the file stream
-    // is fully drained, so toBuffer() must run before reading them.
-    let buffer: Buffer;
-    try {
-      buffer = await file.toBuffer();
-    } catch (error) {
-      if (isFileTooLargeError(error)) {
-        throw new PayloadTooLargeException('Uploaded file is too large');
-      }
-      throw error;
-    }
+    // Fields declared after the file part (e.g. targetFormat) aren't populated
+    // on file.fields until the stream is fully drained, so the upload is read
+    // first - streamed, and aborted as soon as the per-format limit is hit.
+    const buffer = await readUploadWithLimit(
+      file,
+      this.config.get(SIZE_LIMIT_CONFIG_KEYS[sourceFormat]),
+      sourceFormat,
+    );
 
     const targetFormat = parseRequiredMultipartField(
       file.fields.targetFormat,
@@ -138,7 +134,7 @@ export class TransformationController {
         buffer,
       );
     } catch (error) {
-      void this.history.record({
+      await this.history.record({
         userId: req.user.id,
         type: TransformationType.FILE,
         sourceFormat,
@@ -151,7 +147,7 @@ export class TransformationController {
       throw error;
     }
 
-    void this.history.record({
+    await this.history.record({
       userId: req.user.id,
       type: TransformationType.FILE,
       sourceFormat,

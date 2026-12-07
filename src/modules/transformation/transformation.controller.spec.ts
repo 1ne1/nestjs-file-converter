@@ -27,7 +27,15 @@ function buildRequest(
     fileResolved = true,
   } = overrides;
 
-  const file = fileResolved ? { filename, toBuffer, fields } : undefined;
+  const file = fileResolved
+    ? {
+        filename,
+        fields,
+        file: (async function* () {
+          yield await toBuffer();
+        })(),
+      }
+    : undefined;
 
   return {
     file: jest.fn().mockResolvedValue(file),

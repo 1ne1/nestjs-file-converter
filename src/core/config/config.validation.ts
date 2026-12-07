@@ -81,6 +81,10 @@ export const configSchema = z.object({
   UPLOAD_MAX_BYTES: numberEnv(10 * 1024 * 1024),
   AVATAR_MAX_BYTES: numberEnv(5 * 1024 * 1024),
   CONVERT_TIMEOUT_SECONDS: numberEnv(30),
+  // 0 = auto (min(4, cpus - 1), at least 1)
+  CONVERT_POOL_SIZE: numberEnv(0),
+  CONVERT_QUEUE_LIMIT: numberEnv(32),
+  CONVERT_WORKER_MAX_MEMORY_MB: numberEnv(256),
   CONVERT_MAX_SIZE_CSV_BYTES: numberEnv(5 * 1024 * 1024),
   CONVERT_MAX_SIZE_JSON_BYTES: numberEnv(5 * 1024 * 1024),
   CONVERT_MAX_SIZE_XML_BYTES: numberEnv(5 * 1024 * 1024),
@@ -95,6 +99,7 @@ export const configSchema = z.object({
   IMAGE_DEFAULT_RASTER_HEIGHT: numberEnv(600),
 
   HISTORY_RETENTION_DAYS: numberEnv(90),
+  HISTORY_MAX_SAVED_BYTES: numberEnv(10 * 1024 * 1024),
 
   RBAC_POLICY_POLL_SECONDS: numberEnv(5),
   RBAC_POLICY_MAX_STALE_SECONDS: numberEnv(60),

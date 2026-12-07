@@ -1,6 +1,9 @@
 import { PrismaService } from '@/core/database/prisma.service';
 
-type JobTable = 'UserDeletionJob' | 'StorageCleanupJob';
+type JobTable =
+  | 'UserDeletionJob'
+  | 'StorageCleanupJob'
+  | 'TransformationSaveJob';
 
 export const JOB_LEASE_SECONDS = 300;
 export const JOB_MAX_ATTEMPTS = 5;

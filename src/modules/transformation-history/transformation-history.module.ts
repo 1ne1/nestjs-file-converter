@@ -7,6 +7,7 @@ import {
   TransformationHistoryController,
 } from './transformation-history.controller';
 import { TransformationHistoryService } from './transformation-history.service';
+import { TransformationSaveService } from './transformation-save.service';
 
 @Global()
 @Module({
@@ -18,6 +19,7 @@ import { TransformationHistoryService } from './transformation-history.service';
     TransformationHistoryService,
     TransformationHistoryCleanupService,
     HistoryUserEraser,
+    TransformationSaveService,
   ],
   exports: [TransformationHistoryService],
 })

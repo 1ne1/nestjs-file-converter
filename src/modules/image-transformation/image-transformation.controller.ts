@@ -3,7 +3,6 @@ import {
   ForbiddenException,
   Controller,
   Get,
-  PayloadTooLargeException,
   Post,
   Req,
   Res,
@@ -14,7 +13,7 @@ import type { FastifyReply } from 'fastify';
 import { JwtAuthGuard } from '@/core/auth/jwt-auth.guard';
 import type { AuthenticatedRequest } from '@/core/auth/jwt-auth.guard';
 import {
-  isFileTooLargeError,
+  readUploadWithLimit,
   parseOptionalMultipartField,
   parseRequiredMultipartField,
 } from '@/core/http/multipart-field';
@@ -75,17 +74,13 @@ export class ImageTransformationController {
 
     const extFormat = detectImageFormatFromFilename(file.filename);
 
-    // toBuffer() must run before reading other fields - see the file
-    // conversion module for why.
-    let buffer: Buffer;
-    try {
-      buffer = await file.toBuffer();
-    } catch (error) {
-      if (isFileTooLargeError(error)) {
-        throw new PayloadTooLargeException('Uploaded file is too large');
-      }
-      throw error;
-    }
+    // The upload is read before the other fields (see the file conversion
+    // module for why), streamed and capped at the per-format limit.
+    const buffer = await readUploadWithLimit(
+      file,
+      this.imageConversion.getSizeLimit(extFormat),
+      extFormat,
+    );
 
     const requestedFormat = parseRequiredMultipartField(
       file.fields.targetFormat,
@@ -150,7 +145,7 @@ export class ImageTransformationController {
         background,
       });
     } catch (error) {
-      void this.history.record({
+      await this.history.record({
         userId: req.user.id,
         type: TransformationType.IMAGE,
         sourceFormat: extFormat,
@@ -163,7 +158,7 @@ export class ImageTransformationController {
       throw error;
     }
 
-    void this.history.record({
+    await this.history.record({
       userId: req.user.id,
       type: TransformationType.IMAGE,
       sourceFormat: extFormat,

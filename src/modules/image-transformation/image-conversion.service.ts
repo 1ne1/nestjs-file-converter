@@ -40,9 +40,19 @@ export class ImageConversionService {
       );
     }
 
+    // Validate SVG structure before any bytes reach the rasteriser.
+    if (extFormat === 'svg') {
+      assertSvgIsSafe(buffer.toString('utf-8'));
+    }
+
+    // Vector input is scaled to the clamped output size, so only rasters are
+    // held to the output-sized pixel ceiling; SVG keeps sharp's default cap.
+    const limitInputPixels =
+      extFormat === 'svg' ? 268_402_689 : this.getInputPixelLimit();
+
     let metadata: sharp.Metadata;
     try {
-      metadata = await sharp(buffer, { limitInputPixels: true }).metadata();
+      metadata = await sharp(buffer, { limitInputPixels }).metadata();
     } catch {
       throw new BadRequestException('Invalid or corrupted image file');
     }
@@ -60,11 +70,16 @@ export class ImageConversionService {
       );
     }
 
-    if (contentFormat === 'svg') {
-      assertSvgIsSafe(buffer.toString('utf-8'));
+    if (
+      contentFormat !== 'svg' &&
+      metadata.width * metadata.height > limitInputPixels
+    ) {
+      throw new PayloadTooLargeException(
+        'Image dimensions exceed the maximum allowed size',
+      );
     }
 
-    let pipeline = sharp(buffer, { limitInputPixels: true }).timeout({
+    let pipeline = sharp(buffer, { limitInputPixels }).timeout({
       seconds: this.config.get('CONVERT_TIMEOUT_SECONDS'),
     });
 
@@ -128,7 +143,15 @@ export class ImageConversionService {
     };
   }
 
-  private getSizeLimit(format: ImageFormat): number {
+  /** Decoded-pixel ceiling: the largest raster we are willing to produce. */
+  private getInputPixelLimit(): number {
+    return (
+      this.config.get('IMAGE_MAX_RASTER_WIDTH') *
+      this.config.get('IMAGE_MAX_RASTER_HEIGHT')
+    );
+  }
+
+  getSizeLimit(format: ImageFormat): number {
     if (format === 'png') return this.config.get('IMAGE_MAX_SIZE_PNG_BYTES');
     if (format === 'jpeg') return this.config.get('IMAGE_MAX_SIZE_JPEG_BYTES');
     return this.config.get('IMAGE_MAX_SIZE_SVG_BYTES');

@@ -13,6 +13,7 @@ import { SignedCursorService } from '@/core/pagination/signed-cursor.service';
 import { StorageService } from '@/core/storage/storage.service';
 import {
   Prisma,
+  SaveState,
   TransformationHistory,
   TransformationStatus,
   TransformationType,
@@ -56,6 +57,7 @@ export interface HistoryItem {
   durationMs: number;
   errorCode: string | null;
   hasSavedFile: boolean;
+  saveState: SaveState;
   createdAt: Date;
 }
 
@@ -82,23 +84,32 @@ export class TransformationHistoryService {
         Date.now() + retentionDays * 24 * 60 * 60 * 1000,
       );
 
+      // save=true: the bytes go into the outbox in the same statement as the
+      // history row, so a crash can never lose an accepted save request.
+      let save: Prisma.TransformationHistoryUncheckedCreateInput['saveJob'];
       let fileId: string | undefined;
       let fileContentType: string | undefined;
+      let saveState: SaveState = SaveState.NONE;
 
       if (params.save) {
-        fileId = `transformations/${params.userId}/${randomUUID()}.${params.save.extension}`;
-        try {
-          await this.storage.upload(
-            fileId,
-            params.save.buffer,
-            params.save.contentType,
+        if (
+          params.save.buffer.length > this.config.get('HISTORY_MAX_SAVED_BYTES')
+        ) {
+          this.logger.warn(
+            `Result of ${params.save.buffer.length} bytes exceeds the saved-result cap; not saving`,
           );
+          saveState = SaveState.FAILED;
+        } else {
+          fileId = `transformations/${params.userId}/${randomUUID()}.${params.save.extension}`;
           fileContentType = params.save.contentType;
-        } catch (error) {
-          this.logger.error(
-            `Failed to save transformation result to storage: ${String(error)}`,
-          );
-          fileId = undefined;
+          saveState = SaveState.PENDING;
+          save = {
+            create: {
+              storageKey: fileId,
+              contentType: params.save.contentType,
+              payload: new Uint8Array(params.save.buffer),
+            },
+          };
         }
       }
 
@@ -114,6 +125,8 @@ export class TransformationHistoryService {
           errorCode: params.errorCode,
           fileId,
           fileContentType,
+          saveState,
+          saveJob: save,
           expiresAt,
         },
       });
@@ -198,7 +211,11 @@ export class TransformationHistoryService {
   async getFileStream(
     record: TransformationHistory,
   ): Promise<{ stream: NodeJS.ReadableStream; contentType: string }> {
-    if (!record.fileId || record.expiresAt < new Date()) {
+    if (
+      !record.fileId ||
+      record.saveState !== SaveState.SAVED ||
+      record.expiresAt < new Date()
+    ) {
       throw new NotFoundException();
     }
 
@@ -230,7 +247,9 @@ export class TransformationHistoryService {
       fileSize: row.fileSize,
       durationMs: row.durationMs,
       errorCode: row.errorCode,
-      hasSavedFile: row.fileId !== null && row.expiresAt >= new Date(),
+      hasSavedFile:
+        row.saveState === SaveState.SAVED && row.expiresAt >= new Date(),
+      saveState: row.saveState,
       createdAt: row.createdAt,
     };
   }

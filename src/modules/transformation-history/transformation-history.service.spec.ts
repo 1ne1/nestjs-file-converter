@@ -83,7 +83,7 @@ describe('TransformationHistoryService', () => {
       });
     });
 
-    it('uploads the file and records the fileId and content type when save is provided', async () => {
+    it('queues the result in the outbox with the history row when save is provided', async () => {
       await service.record({
         ...baseParams,
         save: {
@@ -93,40 +93,36 @@ describe('TransformationHistoryService', () => {
         },
       });
 
-      expect(storage.upload).toHaveBeenCalledTimes(1);
-      const [key, buffer, contentType] = storage.upload.mock.calls[0];
-      expect(key).toMatch(/^transformations\/user-1\/.+\.json$/);
-      expect(buffer).toEqual(Buffer.from('hello'));
-      expect(contentType).toBe('application/json');
-
-      expect(prisma.transformationHistory.create).toHaveBeenCalledWith({
-        data: expect.objectContaining({
-          fileId: key,
-          fileContentType: 'application/json',
-        }),
+      expect(storage.upload).not.toHaveBeenCalled();
+      const { data } = prisma.transformationHistory.create.mock.calls[0][0];
+      expect(data.saveState).toBe('PENDING');
+      expect(data.fileId).toMatch(/^transformations\/user-1\/.+\.json$/);
+      expect(data.fileContentType).toBe('application/json');
+      expect(data.saveJob.create).toEqual({
+        storageKey: data.fileId,
+        contentType: 'application/json',
+        payload: new Uint8Array(Buffer.from('hello')),
       });
     });
 
-    it('swallows a storage upload failure, still creating the row without a fileId', async () => {
-      storage.upload.mockRejectedValue(new Error('s3 down'));
+    it('does not queue a result above the saved-result cap', async () => {
+      config.get.mockImplementation((key: string) =>
+        key === 'HISTORY_MAX_SAVED_BYTES' ? 3 : 90,
+      );
 
-      await expect(
-        service.record({
-          ...baseParams,
-          save: {
-            buffer: Buffer.from('hello'),
-            contentType: 'application/json',
-            extension: 'json',
-          },
-        }),
-      ).resolves.toBeUndefined();
-
-      expect(prisma.transformationHistory.create).toHaveBeenCalledWith({
-        data: expect.objectContaining({
-          fileId: undefined,
-          fileContentType: undefined,
-        }),
+      await service.record({
+        ...baseParams,
+        save: {
+          buffer: Buffer.from('hello'),
+          contentType: 'application/json',
+          extension: 'json',
+        },
       });
+
+      const { data } = prisma.transformationHistory.create.mock.calls[0][0];
+      expect(data.saveState).toBe('FAILED');
+      expect(data.saveJob).toBeUndefined();
+      expect(data.fileId).toBeUndefined();
     });
 
     it('swallows a Prisma failure without throwing', async () => {
@@ -163,6 +159,7 @@ describe('TransformationHistoryService', () => {
       durationMs: 5,
       errorCode: null,
       fileId: null,
+      saveState: 'NONE',
       fileContentType: null,
       expiresAt: new Date(Date.now() + 86400000),
       createdAt: new Date(),
@@ -278,10 +275,11 @@ describe('TransformationHistoryService', () => {
 
     it('marks hasSavedFile true only when fileId is present and not expired', async () => {
       const rows = [
-        makeRow({ id: 'valid', fileId: 'key-1' }),
+        makeRow({ id: 'valid', fileId: 'key-1', saveState: 'SAVED' }),
         makeRow({
           id: 'expired',
           fileId: 'key-2',
+          saveState: 'SAVED',
           expiresAt: new Date(Date.now() - 1000),
         }),
         makeRow({ id: 'none', fileId: null }),
@@ -315,6 +313,7 @@ describe('TransformationHistoryService', () => {
   describe('getFileStream', () => {
     const baseRecord = {
       id: 'row-1',
+      saveState: 'SAVED',
       userId: 'user-1',
       type: TransformationType.FILE,
       sourceFormat: 'csv',
@@ -332,6 +331,17 @@ describe('TransformationHistoryService', () => {
         service.getFileStream({
           ...baseRecord,
           fileId: null,
+          expiresAt: new Date(Date.now() + 86400000),
+        } as never),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('throws NotFoundException while the save is still pending', async () => {
+      await expect(
+        service.getFileStream({
+          ...baseRecord,
+          fileId: 'key-1',
+          saveState: 'PENDING',
           expiresAt: new Date(Date.now() + 86400000),
         } as never),
       ).rejects.toBeInstanceOf(NotFoundException);

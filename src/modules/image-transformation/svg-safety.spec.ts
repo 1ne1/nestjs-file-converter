@@ -72,3 +72,87 @@ describe('assertSvgIsSafe', () => {
     }
   });
 });
+
+describe('assertSvgIsSafe allowlist (bypass attempts)', () => {
+  const wrap = (inner: string, attrs = '') =>
+    `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" ${attrs}>${inner}</svg>`;
+
+  it.each([
+    [
+      'entity-encoded scheme',
+      wrap('<use href="&#x68;ttp://evil.example/x.svg#a"/>'),
+    ],
+    [
+      'decimal-encoded scheme',
+      wrap('<use href="&#104;ttp://evil.example/x.svg"/>'),
+    ],
+    [
+      'protocol-relative href',
+      wrap('<use xlink:href="//evil.example/x.svg#a"/>'),
+    ],
+    ['file: href', wrap('<use href="file:///etc/passwd"/>')],
+    ['data: href', wrap('<use href="data:image/svg+xml;base64,AAAA"/>')],
+    ['relative href', wrap('<use href="other.svg#a"/>')],
+    [
+      'external url() in attribute',
+      wrap('<rect fill="url(http://evil.example/p)"/>'),
+    ],
+    [
+      'external url() in style attr',
+      wrap('<rect style="fill:url(//evil.example/p)"/>'),
+    ],
+    [
+      '@import in <style>',
+      wrap('<style>@import url(http://evil.example/a.css);</style>'),
+    ],
+    [
+      'external url() in <style>',
+      wrap('<style>rect{fill:url("http://evil.example/p")}</style>'),
+    ],
+    ['<image>', wrap('<image href="#a"/>')],
+    ['<foreignObject>', wrap('<foreignObject><div/></foreignObject>')],
+    [
+      '<animate> retargeting an href',
+      wrap(
+        '<use id="a"/><animate href="#a" attributeName="href" to="http://x"/>',
+      ),
+    ],
+    ['<script> inside an allowed container', wrap('<g><script>1</script></g>')],
+    ['xml:base', wrap('<use href="#a"/>', 'xml:base="http://evil.example/"')],
+    ['uppercase event handler', wrap('<rect ONCLICK="x()"/>')],
+    ['javascript: in an attribute', wrap('<a/>')],
+    ['unknown namespace element', wrap('<svg:rect/>')],
+    ['malformed xml', '<svg><rect></svg>'],
+    ['non-svg root', '<html><body/></html>'],
+    ['two roots', '<svg/><svg/>'],
+    ['empty input', ''],
+  ])('rejects %s', (_label, svg) => {
+    expect(() => assertSvgIsSafe(svg)).toThrow(BadRequestException);
+  });
+
+  it('accepts common graphical features', () => {
+    const svg = `<?xml version="1.0" encoding="UTF-8"?>
+<!-- a comment -->
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 100 100" style="background:#fff">
+  <title>t</title>
+  <style>.a{fill:url(#g)}</style>
+  <defs>
+    <linearGradient id="g"><stop offset="0" stop-color="red"/></linearGradient>
+    <filter id="f"><feGaussianBlur stdDeviation="2"/></filter>
+    <symbol id="s"><circle r="5"/></symbol>
+  </defs>
+  <g filter="url(#f)"><use xlink:href="#s" x="1"/><path d="M0 0L10 10" class="a"/><text>hi &amp; bye</text></g>
+</svg>`;
+    expect(() => assertSvgIsSafe(svg)).not.toThrow();
+  });
+
+  it('rejects documents nested deeper than the limit', () => {
+    const deep = '<g>'.repeat(80) + '</g>'.repeat(80);
+    expect(() => assertSvgIsSafe(wrap(deep))).toThrow(BadRequestException);
+  });
+
+  it('rejects documents with too many nodes', () => {
+    const wide = '<rect/>'.repeat(50_001);
+    expect(() => assertSvgIsSafe(wrap(wide))).toThrow(BadRequestException);
+  });
+});

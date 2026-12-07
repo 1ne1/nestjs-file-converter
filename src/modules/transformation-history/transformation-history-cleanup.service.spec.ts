@@ -4,20 +4,23 @@ import { StorageService } from '@/core/storage/storage.service';
 import { TransformationHistoryCleanupService } from './transformation-history-cleanup.service';
 
 describe('TransformationHistoryCleanupService', () => {
-  let prisma: {
-    transformationHistory: { findMany: jest.Mock; deleteMany: jest.Mock };
+  let tx: {
+    $queryRaw: jest.Mock;
+    transformationHistory: { deleteMany: jest.Mock };
   };
+  let prisma: { $transaction: jest.Mock };
   let storage: { delete: jest.Mock };
   let service: TransformationHistoryCleanupService;
 
   beforeEach(() => {
-    jest.clearAllMocks();
-
-    prisma = {
+    tx = {
+      $queryRaw: jest.fn(),
       transformationHistory: {
-        findMany: jest.fn(),
         deleteMany: jest.fn().mockResolvedValue(undefined),
       },
+    };
+    prisma = {
+      $transaction: jest.fn((fn: (client: typeof tx) => unknown) => fn(tx)),
     };
     storage = { delete: jest.fn().mockResolvedValue(undefined) };
 
@@ -35,16 +38,17 @@ describe('TransformationHistoryCleanupService', () => {
   });
 
   it('does nothing when there are no expired records', async () => {
-    prisma.transformationHistory.findMany.mockResolvedValue([]);
+    tx.$queryRaw.mockResolvedValue([]);
 
     await service.purgeExpired();
 
     expect(storage.delete).not.toHaveBeenCalled();
-    expect(prisma.transformationHistory.deleteMany).not.toHaveBeenCalled();
+    expect(tx.transformationHistory.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
   });
 
-  it('deletes files for expired records with a fileId, then deletes the rows', async () => {
-    prisma.transformationHistory.findMany.mockResolvedValue([
+  it('deletes objects first, then the rows', async () => {
+    tx.$queryRaw.mockResolvedValue([
       { id: 'a', fileId: 'key-a' },
       { id: 'b', fileId: null },
       { id: 'c', fileId: 'key-c' },
@@ -53,44 +57,59 @@ describe('TransformationHistoryCleanupService', () => {
     await service.purgeExpired();
 
     expect(storage.delete).toHaveBeenCalledTimes(2);
-    expect(storage.delete).toHaveBeenCalledWith('key-a');
-    expect(storage.delete).toHaveBeenCalledWith('key-c');
-
-    expect(prisma.transformationHistory.deleteMany).toHaveBeenCalledWith({
+    expect(tx.transformationHistory.deleteMany).toHaveBeenCalledWith({
       where: { id: { in: ['a', 'b', 'c'] } },
     });
   });
 
-  it('continues deleting remaining files and still deletes all rows when one storage delete fails', async () => {
-    storage.delete.mockImplementation((key: string) => {
-      if (key === 'key-a') {
-        return Promise.reject(new Error('s3 failure'));
-      }
-      return Promise.resolve(undefined);
-    });
-
-    prisma.transformationHistory.findMany.mockResolvedValue([
+  it('keeps rows whose storage delete failed so they are retried', async () => {
+    storage.delete.mockImplementation((key: string) =>
+      key === 'key-a'
+        ? Promise.reject(new Error('s3 failure'))
+        : Promise.resolve(undefined),
+    );
+    tx.$queryRaw.mockResolvedValue([
       { id: 'a', fileId: 'key-a' },
       { id: 'b', fileId: 'key-b' },
     ]);
 
     await service.purgeExpired();
 
-    expect(storage.delete).toHaveBeenCalledWith('key-a');
     expect(storage.delete).toHaveBeenCalledWith('key-b');
-    expect(prisma.transformationHistory.deleteMany).toHaveBeenCalledWith({
-      where: { id: { in: ['a', 'b'] } },
+    expect(tx.transformationHistory.deleteMany).toHaveBeenCalledWith({
+      where: { id: { in: ['b'] } },
     });
   });
 
-  it('queries for records whose expiresAt is in the past', async () => {
-    prisma.transformationHistory.findMany.mockResolvedValue([]);
-    const before = Date.now();
+  it('processes full batches repeatedly until a short one', async () => {
+    const full = Array.from({ length: 100 }, (_, i) => ({
+      id: `id-${i}`,
+      fileId: null,
+    }));
+    tx.$queryRaw
+      .mockResolvedValueOnce(full)
+      .mockResolvedValueOnce([{ id: 'last', fileId: null }]);
 
     await service.purgeExpired();
 
-    const callArg = prisma.transformationHistory.findMany.mock.calls[0][0];
-    expect(callArg.select).toEqual({ id: true, fileId: true });
-    expect(callArg.where.expiresAt.lt.getTime()).toBeGreaterThanOrEqual(before);
+    expect(prisma.$transaction).toHaveBeenCalledTimes(2);
+  });
+
+  it('stops early when nothing in a full batch could be removed', async () => {
+    storage.delete.mockRejectedValue(new Error('s3 down'));
+    tx.$queryRaw.mockResolvedValue(
+      Array.from({ length: 100 }, (_, i) => ({ id: `id-${i}`, fileId: 'k' })),
+    );
+
+    await service.purgeExpired();
+
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(tx.transformationHistory.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it('never throws out of the cron handler', async () => {
+    prisma.$transaction.mockRejectedValue(new Error('db down'));
+
+    await expect(service.purgeExpired()).resolves.toBeUndefined();
   });
 });
