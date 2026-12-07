@@ -45,6 +45,42 @@ services:
       - "${SMTP_PORT}:1025"
       - "${SMTP_WEB_PORT}:8025"
 
+  migrate:
+    build:
+      context: .
+      target: migrate
+    container_name: mnt-migrate
+    profiles: ["app"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  backend:
+    build:
+      context: .
+      target: runtime
+    container_name: mnt-backend
+    profiles: ["app"]
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      STORAGE_ENDPOINT: http://minio:9000
+      SMTP_HOST: mailhog
+      SMTP_PORT: "1025"
+    ports:
+      - "${PORT}:${PORT}"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      minio:
+        condition: service_healthy
+
 volumes:
   postgres_data:
     driver: local
