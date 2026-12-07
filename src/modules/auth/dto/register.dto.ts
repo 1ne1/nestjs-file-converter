@@ -1,7 +1,9 @@
 import { z } from 'zod';
 
+import { emailSchema } from '@/core/validation/email.schema';
+
 export const registerSchema = z.object({
-  email: z.email(),
+  email: emailSchema,
   password: z.string().min(8),
 });
 

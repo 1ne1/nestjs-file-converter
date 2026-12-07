@@ -86,35 +86,51 @@ export class ChallengeService {
       where: { id: challengeId },
     });
 
-    if (!challenge) {
+    if (
+      !challenge ||
+      challenge.consumedAt ||
+      challenge.expiresAt < new Date()
+    ) {
       throw new BadRequestException('Invalid or expired code');
     }
 
-    if (challenge.consumedAt) {
-      throw new BadRequestException('Invalid or expired code');
-    }
+    // Claim an attempt atomically *before* checking the secret, so parallel
+    // requests cannot verify more than maxAttempts guesses.
+    const claimed = await this.prisma.emailChallenge.updateMany({
+      where: {
+        id: challengeId,
+        consumedAt: null,
+        attempts: { lt: challenge.maxAttempts },
+        expiresAt: { gt: new Date() },
+      },
+      data: { attempts: { increment: 1 } },
+    });
 
-    if (challenge.expiresAt < new Date()) {
-      throw new BadRequestException('Invalid or expired code');
-    }
-
-    if (challenge.attempts >= challenge.maxAttempts) {
-      throw new BadRequestException('Attempt limit exceeded');
+    if (claimed.count !== 1) {
+      throw new BadRequestException(
+        challenge.attempts >= challenge.maxAttempts
+          ? 'Attempt limit exceeded'
+          : 'Invalid or expired code',
+      );
     }
 
     const matches = await argon2.verify(challenge.secretHash, secret);
 
     if (!matches) {
-      await this.prisma.emailChallenge.update({
-        where: { id: challengeId },
-        data: { attempts: { increment: 1 } },
-      });
       throw new BadRequestException('Invalid or expired code');
     }
 
-    return this.prisma.emailChallenge.update({
-      where: { id: challengeId },
-      data: { consumedAt: new Date() },
+    // Single-use: only one concurrent request can flip consumedAt.
+    const consumedAt = new Date();
+    const consumed = await this.prisma.emailChallenge.updateMany({
+      where: { id: challengeId, consumedAt: null },
+      data: { consumedAt },
     });
+
+    if (consumed.count !== 1) {
+      throw new BadRequestException('Invalid or expired code');
+    }
+
+    return { ...challenge, attempts: challenge.attempts + 1, consumedAt };
   }
 }

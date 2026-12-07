@@ -248,11 +248,16 @@ describe('AuthService', () => {
   describe('login', () => {
     it('throws UnauthorizedException when the user does not exist', async () => {
       users.findByEmail.mockResolvedValue(null);
+      mockedArgon2.hash.mockResolvedValue('dummy-hash' as never);
+      mockedArgon2.verify.mockResolvedValue(false);
 
       await expect(
         service.login({ email: 'missing@example.com', password: 'whatever' }),
-      ).rejects.toThrow(UnauthorizedException);
-      expect(mockedArgon2.verify).not.toHaveBeenCalled();
+      ).rejects.toMatchObject({
+        response: expect.objectContaining({ code: 'invalid_credentials' }),
+      });
+      // Constant-time behaviour: a verification still runs for unknown emails.
+      expect(mockedArgon2.verify).toHaveBeenCalledTimes(1);
     });
 
     it('throws UnauthorizedException when the password does not match', async () => {
@@ -268,10 +273,13 @@ describe('AuthService', () => {
       users.findByEmail.mockResolvedValue(
         buildUser({ status: UserStatus.BLOCKED }),
       );
+      mockedArgon2.verify.mockResolvedValue(true);
 
       await expect(
         service.login({ email: 'alice@example.com', password: 'Password123!' }),
-      ).rejects.toThrow(UnauthorizedException);
+      ).rejects.toMatchObject({
+        response: expect.objectContaining({ code: 'invalid_credentials' }),
+      });
     });
 
     it('issues tokens directly when confirmation is disabled', async () => {
@@ -406,7 +414,7 @@ describe('AuthService', () => {
     });
 
     it('throws UnauthorizedException when the user is not active', async () => {
-      jwt.verifyAsync.mockResolvedValue({ sub: 'user-1' });
+      jwt.verifyAsync.mockResolvedValue({ sub: 'user-1', typ: 'refresh' });
       users.findById.mockResolvedValue(
         buildUser({ status: UserStatus.DELETED }),
       );
@@ -417,7 +425,7 @@ describe('AuthService', () => {
     });
 
     it('throws UnauthorizedException when the user no longer exists', async () => {
-      jwt.verifyAsync.mockResolvedValue({ sub: 'user-1' });
+      jwt.verifyAsync.mockResolvedValue({ sub: 'user-1', typ: 'refresh' });
       users.findById.mockResolvedValue(null);
 
       await expect(service.refresh('good-token')).rejects.toThrow(
@@ -426,13 +434,42 @@ describe('AuthService', () => {
     });
 
     it('issues new tokens on success', async () => {
-      jwt.verifyAsync.mockResolvedValue({ sub: 'user-1' });
+      jwt.verifyAsync.mockResolvedValue({ sub: 'user-1', typ: 'refresh' });
       users.findById.mockResolvedValue(buildUser());
 
       const tokens = await service.refresh('good-token');
 
       expect(tokens.accessToken).toBe('signed-token');
       expect(tokens.refreshToken).toBe('signed-token');
+    });
+
+    it('rejects a token whose typ is not refresh', async () => {
+      jwt.verifyAsync.mockResolvedValue({ sub: 'user-1', typ: 'access' });
+
+      await expect(service.refresh('access-as-refresh')).rejects.toThrow(
+        UnauthorizedException,
+      );
+      expect(users.findById).not.toHaveBeenCalled();
+    });
+
+    it('signs tokens with typ, issuer and audience claims', async () => {
+      config.get.mockImplementation(
+        (key: string) =>
+          ({ ...configDefaults, JWT_ISSUER: 'iss', JWT_AUDIENCE: 'aud' })[key],
+      );
+      jwt.verifyAsync.mockResolvedValue({ sub: 'user-1', typ: 'refresh' });
+      users.findById.mockResolvedValue(buildUser());
+
+      await service.refresh('good-token');
+
+      expect(jwt.sign).toHaveBeenCalledWith(
+        expect.objectContaining({ sub: 'user-1', typ: 'access' }),
+        expect.objectContaining({ issuer: 'iss', audience: 'aud' }),
+      );
+      expect(jwt.sign).toHaveBeenCalledWith(
+        expect.objectContaining({ sub: 'user-1', typ: 'refresh' }),
+        expect.objectContaining({ issuer: 'iss', audience: 'aud' }),
+      );
     });
   });
 });

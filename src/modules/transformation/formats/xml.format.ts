@@ -46,6 +46,7 @@ export class XmlSerializer implements FormatSerializer {
   });
 
   serialize(data: unknown): Buffer {
+    assertValidElementNames(data);
     try {
       const wrapped = { [ROOT_TAG]: wrapForXml(data) };
       return Buffer.from(this.builder.build(wrapped), 'utf-8');
@@ -60,4 +61,31 @@ function wrapForXml(data: unknown): unknown {
     return { [ARRAY_ITEM_TAG]: data };
   }
   return data;
+}
+
+const XML_NAME = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+
+function assertValidElementNames(
+  data: unknown,
+  seen: WeakSet<object> = new WeakSet(),
+): void {
+  if (typeof data !== 'object' || data === null || seen.has(data)) return;
+  seen.add(data);
+
+  if (Array.isArray(data)) {
+    data.forEach((item) => assertValidElementNames(item, seen));
+    return;
+  }
+
+  for (const [key, value] of Object.entries(data)) {
+    const name = key.startsWith(ATTRIBUTE_PREFIX)
+      ? key.slice(ATTRIBUTE_PREFIX.length)
+      : key;
+    if (key !== '#text' && !XML_NAME.test(name)) {
+      throw new BadRequestException(
+        `Key "${key}" is not a valid XML element name`,
+      );
+    }
+    assertValidElementNames(value, seen);
+  }
 }

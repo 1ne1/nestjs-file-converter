@@ -1,3 +1,5 @@
+import { randomBytes } from 'node:crypto';
+
 import {
   BadRequestException,
   ConflictException,
@@ -8,6 +10,7 @@ import {
 import { JwtService } from '@nestjs/jwt';
 import * as argon2 from 'argon2';
 
+import type { JwtClaims, JwtTokenType } from '@/core/auth/jwt-claims';
 import { ChallengeService } from '@/core/challenge/challenge.service';
 import { ConfigService } from '@/core/config/config.service';
 import { MailService } from '@/core/mail/mail.service';
@@ -37,6 +40,21 @@ export type LoginResult =
 
 const ACCESS_TOKEN_TTL = '15m';
 const REFRESH_TOKEN_TTL = '30d';
+
+let dummyPasswordHash: Promise<string> | undefined;
+
+function getDummyPasswordHash(): Promise<string> {
+  dummyPasswordHash ??= argon2.hash(randomBytes(16).toString('hex'));
+  return dummyPasswordHash;
+}
+
+function invalidCredentials(): UnauthorizedException {
+  return new UnauthorizedException({
+    statusCode: 401,
+    code: 'invalid_credentials',
+    message: 'Invalid email or password',
+  });
+}
 
 interface PendingRegistrationMetadata {
   passwordHash: string;
@@ -149,14 +167,20 @@ export class AuthService {
   async login(dto: LoginDto): Promise<LoginResult> {
     const user = await this.users.findByEmail(dto.email);
 
-    if (!user || !(await argon2.verify(user.passwordHash, dto.password))) {
-      this.logger.warn('Login failed: invalid credentials');
-      throw new UnauthorizedException('Invalid email or password');
-    }
+    // Always run one argon2 verification so response time does not reveal
+    // whether the email exists.
+    const passwordMatches = await argon2.verify(
+      user?.passwordHash ?? (await getDummyPasswordHash()),
+      dto.password,
+    );
 
-    if (user.status === UserStatus.BLOCKED) {
-      this.logger.warn(`Login failed: account blocked (user ${user.id})`);
-      throw new UnauthorizedException('Account is blocked');
+    if (!user || !passwordMatches || user.status !== UserStatus.ACTIVE) {
+      this.logger.warn(
+        user && passwordMatches
+          ? `Login failed: account not active (user ${user.id})`
+          : 'Login failed: invalid credentials',
+      );
+      throw invalidCredentials();
     }
 
     if (!this.config.get('LOGIN_EMAIL_CONFIRMATION_ENABLED')) {
@@ -247,12 +271,14 @@ export class AuthService {
     }
 
     const payload = await this.jwt
-      .verifyAsync<{ sub: string }>(refreshToken, {
+      .verifyAsync<JwtClaims>(refreshToken, {
         secret: this.config.get('JWT_REFRESH_SECRET'),
+        issuer: this.config.get('JWT_ISSUER'),
+        audience: this.config.get('JWT_AUDIENCE'),
       })
       .catch(() => null);
 
-    if (!payload) {
+    if (!payload || payload.typ !== 'refresh') {
       throw new UnauthorizedException();
     }
 
@@ -266,18 +292,22 @@ export class AuthService {
   }
 
   private issueTokens(user: User): AuthTokens {
-    const payload = { sub: user.id, email: user.email };
+    return {
+      accessToken: this.signToken(user, 'access', ACCESS_TOKEN_TTL),
+      refreshToken: this.signToken(user, 'refresh', REFRESH_TOKEN_TTL),
+    };
+  }
 
-    const accessToken = this.jwt.sign(payload, {
-      secret: this.config.get('JWT_ACCESS_SECRET'),
-      expiresIn: ACCESS_TOKEN_TTL,
+  private signToken(user: User, typ: JwtTokenType, expiresIn: string): string {
+    const claims: JwtClaims = { sub: user.id, email: user.email, typ };
+
+    return this.jwt.sign(claims, {
+      secret: this.config.get(
+        typ === 'access' ? 'JWT_ACCESS_SECRET' : 'JWT_REFRESH_SECRET',
+      ),
+      issuer: this.config.get('JWT_ISSUER'),
+      audience: this.config.get('JWT_AUDIENCE'),
+      expiresIn: expiresIn as never,
     });
-
-    const refreshToken = this.jwt.sign(payload, {
-      secret: this.config.get('JWT_REFRESH_SECRET'),
-      expiresIn: REFRESH_TOKEN_TTL,
-    });
-
-    return { accessToken, refreshToken };
   }
 }

@@ -1,9 +1,11 @@
 import { z } from 'zod';
 
+import { emailSchema } from '@/core/validation/email.schema';
+
 export const updateUserSchema = z
   .object({
     name: z.string().trim().min(1).max(100),
-    email: z.email(),
+    email: emailSchema,
     photo: z.url().nullable(),
     status: z.enum(['ACTIVE', 'BLOCKED']),
   })

@@ -8,6 +8,7 @@ import { JwtService } from '@nestjs/jwt';
 import { FastifyRequest } from 'fastify';
 
 import { ConfigService } from '@/core/config/config.service';
+import type { JwtClaims } from './jwt-claims';
 import { UserStatus } from '@/generated/prisma/client';
 import { UsersService } from '@/modules/users/users.service';
 
@@ -35,12 +36,14 @@ export class JwtAuthGuard implements CanActivate {
     }
 
     const payload = await this.jwt
-      .verifyAsync<{
-        sub: string;
-      }>(token, { secret: this.config.get('JWT_ACCESS_SECRET') })
+      .verifyAsync<JwtClaims>(token, {
+        secret: this.config.get('JWT_ACCESS_SECRET'),
+        issuer: this.config.get('JWT_ISSUER'),
+        audience: this.config.get('JWT_AUDIENCE'),
+      })
       .catch(() => null);
 
-    if (!payload) {
+    if (!payload || payload.typ !== 'access') {
       throw new UnauthorizedException();
     }
 

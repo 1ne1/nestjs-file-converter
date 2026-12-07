@@ -47,6 +47,7 @@ describe('ImageConversionService', () => {
       IMAGE_MAX_RASTER_HEIGHT: 4096,
       IMAGE_DEFAULT_RASTER_WIDTH: 800,
       IMAGE_DEFAULT_RASTER_HEIGHT: 600,
+      CONVERT_TIMEOUT_SECONDS: 30,
     };
     config = {
       get: (key: string) => configValues[key],

@@ -99,6 +99,12 @@ export class TransformationController {
         'save must be a boolean',
       ) ?? false;
 
+    if (sourceFormat === targetFormat) {
+      throw new BadRequestException(
+        'Source and target formats must be different',
+      );
+    }
+
     const maxSize = this.config.get(SIZE_LIMIT_CONFIG_KEYS[sourceFormat]);
     if (buffer.length > maxSize) {
       throw new PayloadTooLargeException(

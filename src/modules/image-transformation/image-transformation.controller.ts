@@ -111,7 +111,7 @@ export class ImageTransformationController {
     const background = parseOptionalMultipartField(
       file.fields.background,
       backgroundSchema,
-      'background must be a non-empty string',
+      'background must be a valid CSS color',
     );
     const save =
       parseOptionalMultipartField(

@@ -1,4 +1,4 @@
-import { HttpException, RequestTimeoutException } from '@nestjs/common';
+import { HttpException, GatewayTimeoutException } from '@nestjs/common';
 
 jest.mock('node:worker_threads', () => ({ Worker: jest.fn() }));
 
@@ -71,10 +71,10 @@ describe('WorkerConversionService', () => {
     }
   });
 
-  it('rejects with RequestTimeoutException and terminates the worker after the timeout', async () => {
+  it('rejects with GatewayTimeoutException and terminates the worker after the timeout', async () => {
     const promise = service.convert('csv', 'json', Buffer.from('in'));
     const assertion = expect(promise).rejects.toBeInstanceOf(
-      RequestTimeoutException,
+      GatewayTimeoutException,
     );
 
     jest.advanceTimersByTime(30_000);

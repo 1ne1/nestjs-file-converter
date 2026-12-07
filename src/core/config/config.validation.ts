@@ -18,7 +18,7 @@ export const configSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535),
   NODE_ENV: z.enum(['development', 'production']),
 
-  COOKIE_SECRET: z.string().min(1),
+  COOKIE_SECRET: z.string().min(32),
 
   HEALTH_CHECK_ENABLED: booleanEnv(false),
 
@@ -46,8 +46,18 @@ export const configSchema = z.object({
   STORAGE_SECRET_ACCESS_KEY: z.string().min(1),
   STORAGE_FORCE_PATH_STYLE: booleanEnv(true),
 
-  JWT_ACCESS_SECRET: z.string().min(1),
-  JWT_REFRESH_SECRET: z.string().min(1),
+  JWT_ACCESS_SECRET: z.string().min(32),
+  JWT_REFRESH_SECRET: z.string().min(32),
+  JWT_ISSUER: z
+    .string()
+    .min(1)
+    .optional()
+    .transform((value) => value ?? 'mnt-api'),
+  JWT_AUDIENCE: z
+    .string()
+    .min(1)
+    .optional()
+    .transform((value) => value ?? 'mnt-clients'),
 
   SMTP_HOST: z.string().min(1),
   SMTP_PORT: z.coerce.number().int().min(1).max(65535),

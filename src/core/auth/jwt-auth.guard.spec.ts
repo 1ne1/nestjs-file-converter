@@ -20,7 +20,16 @@ describe('JwtAuthGuard', () => {
 
   beforeEach(() => {
     jwt = { verifyAsync: jest.fn() };
-    config = { get: jest.fn().mockReturnValue('access-secret') };
+    config = {
+      get: jest.fn(
+        (key: string) =>
+          ({
+            JWT_ACCESS_SECRET: 'access-secret',
+            JWT_ISSUER: 'iss',
+            JWT_AUDIENCE: 'aud',
+          })[key],
+      ),
+    };
     users = { findById: jest.fn() };
     guard = new JwtAuthGuard(jwt, config, users);
   });
@@ -44,7 +53,7 @@ describe('JwtAuthGuard', () => {
   });
 
   it('throws UnauthorizedException when the user does not exist', async () => {
-    jwt.verifyAsync.mockResolvedValue({ sub: 'user-1' });
+    jwt.verifyAsync.mockResolvedValue({ sub: 'user-1', typ: 'access' });
     users.findById.mockResolvedValue(null);
     const context = makeContext({ access_token: 'good-token' });
 
@@ -54,7 +63,7 @@ describe('JwtAuthGuard', () => {
   });
 
   it('throws UnauthorizedException when the user is blocked', async () => {
-    jwt.verifyAsync.mockResolvedValue({ sub: 'user-1' });
+    jwt.verifyAsync.mockResolvedValue({ sub: 'user-1', typ: 'access' });
     users.findById.mockResolvedValue({
       id: 'user-1',
       email: 'a@example.com',
@@ -68,7 +77,7 @@ describe('JwtAuthGuard', () => {
   });
 
   it('throws UnauthorizedException when the user is deleted', async () => {
-    jwt.verifyAsync.mockResolvedValue({ sub: 'user-1' });
+    jwt.verifyAsync.mockResolvedValue({ sub: 'user-1', typ: 'access' });
     users.findById.mockResolvedValue({
       id: 'user-1',
       email: 'a@example.com',
@@ -82,7 +91,7 @@ describe('JwtAuthGuard', () => {
   });
 
   it('sets request.user and allows the request through for an active user', async () => {
-    jwt.verifyAsync.mockResolvedValue({ sub: 'user-1' });
+    jwt.verifyAsync.mockResolvedValue({ sub: 'user-1', typ: 'access' });
     users.findById.mockResolvedValue({
       id: 'user-1',
       email: 'a@example.com',
@@ -98,7 +107,7 @@ describe('JwtAuthGuard', () => {
   });
 
   it('passes the configured access secret to verifyAsync', async () => {
-    jwt.verifyAsync.mockResolvedValue({ sub: 'user-1' });
+    jwt.verifyAsync.mockResolvedValue({ sub: 'user-1', typ: 'access' });
     users.findById.mockResolvedValue({
       id: 'user-1',
       email: 'a@example.com',
@@ -110,6 +119,18 @@ describe('JwtAuthGuard', () => {
 
     expect(jwt.verifyAsync).toHaveBeenCalledWith('good-token', {
       secret: 'access-secret',
+      issuer: 'iss',
+      audience: 'aud',
     });
+  });
+
+  it('rejects a token that is not an access token (e.g. a refresh token)', async () => {
+    jwt.verifyAsync.mockResolvedValue({ sub: 'user-1', typ: 'refresh' });
+    const context = makeContext({ access_token: 'refresh-as-access' });
+
+    await expect(guard.canActivate(context)).rejects.toThrow(
+      UnauthorizedException,
+    );
+    expect(users.findById).not.toHaveBeenCalled();
   });
 });

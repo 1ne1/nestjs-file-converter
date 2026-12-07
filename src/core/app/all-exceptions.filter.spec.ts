@@ -1,4 +1,4 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, HttpException } from '@nestjs/common';
 
 import { AllExceptionsFilter } from './all-exceptions.filter';
 
@@ -36,7 +36,11 @@ describe('AllExceptionsFilter', () => {
 
     expect(httpAdapter.reply).toHaveBeenCalledWith(
       expect.anything(),
-      exception.getResponse(),
+      expect.objectContaining({
+        statusCode: 400,
+        code: 'bad_request',
+        message: 'bad input',
+      }),
       400,
     );
   });
@@ -51,6 +55,7 @@ describe('AllExceptionsFilter', () => {
       expect.anything(),
       {
         statusCode: 500,
+        code: 'internal_error',
         message: 'Internal server error',
       },
       500,
@@ -66,9 +71,87 @@ describe('AllExceptionsFilter', () => {
       expect.anything(),
       {
         statusCode: 500,
+        code: 'internal_error',
         message: 'Internal server error',
       },
       500,
+    );
+  });
+
+  it('maps Prisma unique violations to 409', () => {
+    const exception = Object.assign(new Error('dup'), {
+      name: 'PrismaClientKnownRequestError',
+      code: 'P2002',
+    });
+
+    filter.catch(exception, makeHost());
+
+    expect(httpAdapter.reply).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ statusCode: 409, code: 'conflict' }),
+      409,
+    );
+  });
+
+  it('maps Prisma record-not-found to 404', () => {
+    const exception = Object.assign(new Error('missing'), {
+      name: 'PrismaClientKnownRequestError',
+      code: 'P2025',
+    });
+
+    filter.catch(exception, makeHost());
+
+    expect(httpAdapter.reply).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ statusCode: 404, code: 'not_found' }),
+      404,
+    );
+  });
+
+  it('keeps the status of Fastify client errors', () => {
+    const exception = Object.assign(new Error('not multipart'), {
+      statusCode: 406,
+      code: 'FST_INVALID_MULTIPART_CONTENT_TYPE',
+    });
+
+    filter.catch(exception, makeHost());
+
+    expect(httpAdapter.reply).toHaveBeenCalledWith(
+      expect.anything(),
+      {
+        statusCode: 406,
+        code: 'fst_invalid_multipart_content_type',
+        message: 'not multipart',
+      },
+      406,
+    );
+  });
+
+  it('preserves a machine-readable code from the exception body', () => {
+    const exception = new HttpException(
+      { code: 'invalid_credentials', message: 'nope' },
+      401,
+    );
+
+    filter.catch(exception, makeHost());
+
+    expect(httpAdapter.reply).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ code: 'invalid_credentials', statusCode: 401 }),
+      401,
+    );
+  });
+
+  it('adds the request id as traceId', () => {
+    const host = makeHost();
+    host.switchToHttp().getRequest().id = 'req-1';
+
+    filter.catch(new BadRequestException('x'), host);
+
+    expect(httpAdapter.reply).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ traceId: 'req-1' }),
+      400,
     );
   });
 });

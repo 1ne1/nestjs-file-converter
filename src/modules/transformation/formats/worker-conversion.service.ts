@@ -2,9 +2,10 @@ import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 
 import {
+  GatewayTimeoutException,
   HttpException,
   Injectable,
-  RequestTimeoutException,
+  Logger,
 } from '@nestjs/common';
 
 import { ConfigService } from '@/core/config/config.service';
@@ -14,6 +15,8 @@ import type { FileFormat } from './format.types';
 
 @Injectable()
 export class WorkerConversionService {
+  private readonly logger = new Logger(WorkerConversionService.name);
+
   constructor(private readonly config: ConfigService) {}
 
   convert(
@@ -37,7 +40,7 @@ export class WorkerConversionService {
 
       const timer = setTimeout(() => {
         settle(() =>
-          reject(new RequestTimeoutException('Conversion timed out')),
+          reject(new GatewayTimeoutException('Conversion timed out')),
         );
       }, timeoutMs);
 
@@ -48,7 +51,13 @@ export class WorkerConversionService {
             return;
           }
 
-          const error = new HttpException(response.message, response.status);
+          if (response.status >= 500) {
+            this.logger.error(`Conversion worker failed: ${response.message}`);
+          }
+          const error = new HttpException(
+            response.status >= 500 ? 'Conversion failed' : response.message,
+            response.status,
+          );
           Object.assign(error, { errorCode: response.name });
           reject(error);
         });

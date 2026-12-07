@@ -25,8 +25,6 @@ export interface ConvertImageParams {
   background?: string;
 }
 
-const CONVERSION_TIMEOUT_SECONDS = 30;
-
 @Injectable()
 export class ImageConversionService {
   constructor(private readonly config: ConfigService) {}
@@ -67,20 +65,29 @@ export class ImageConversionService {
     }
 
     let pipeline = sharp(buffer, { limitInputPixels: true }).timeout({
-      seconds: CONVERSION_TIMEOUT_SECONDS,
+      seconds: this.config.get('CONVERT_TIMEOUT_SECONDS'),
     });
 
-    if (contentFormat === 'svg') {
-      const { width, height } = this.resolveRasterDimensions(
-        params.width,
-        params.height,
-        metadata,
-      );
-      pipeline = pipeline
-        .resize(width, height, { fit: 'contain', background })
-        .flatten({ background });
-    } else if (targetFormat === 'jpeg') {
-      pipeline = pipeline.flatten({ background });
+    try {
+      if (contentFormat === 'svg') {
+        const { width, height } = this.resolveRasterDimensions(
+          params.width,
+          params.height,
+          metadata,
+        );
+        pipeline = pipeline
+          .resize(width, height, { fit: 'contain', background })
+          .flatten({ background });
+      } else {
+        // Metadata is stripped on output, so bake the EXIF orientation in.
+        pipeline = pipeline.rotate();
+        if (targetFormat === 'jpeg') {
+          pipeline = pipeline.flatten({ background });
+        }
+      }
+    } catch (error) {
+      if (error instanceof BadRequestException) throw error;
+      throw new BadRequestException('Invalid conversion parameters');
     }
 
     try {

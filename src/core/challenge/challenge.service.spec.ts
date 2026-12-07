@@ -23,6 +23,7 @@ describe('ChallengeService', () => {
       findFirst: jest.Mock;
       create: jest.Mock;
       update: jest.Mock;
+      updateMany: jest.Mock;
       findUnique: jest.Mock;
     };
   };
@@ -33,6 +34,7 @@ describe('ChallengeService', () => {
         findFirst: jest.fn(),
         create: jest.fn(),
         update: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
         findUnique: jest.fn(),
       },
     };
@@ -210,13 +212,25 @@ describe('ChallengeService', () => {
       prisma.emailChallenge.findUnique.mockResolvedValue(
         makeChallenge({ attempts: 5, maxAttempts: 5 }),
       );
+      prisma.emailChallenge.updateMany.mockResolvedValue({ count: 0 });
 
       await expect(service.verify('challenge-1', 'code')).rejects.toThrow(
         new BadRequestException('Attempt limit exceeded'),
       );
     });
 
-    it('increments attempts and throws on a wrong secret', async () => {
+    it('rejects when a concurrent request claimed the last attempt', async () => {
+      prisma.emailChallenge.findUnique.mockResolvedValue(
+        makeChallenge({ attempts: 4, maxAttempts: 5 }),
+      );
+      prisma.emailChallenge.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(service.verify('challenge-1', 'code')).rejects.toThrow(
+        new BadRequestException('Invalid or expired code'),
+      );
+    });
+
+    it('claims an attempt atomically before checking a wrong secret', async () => {
       const secretHash = await argon2.hash('correct-secret');
       prisma.emailChallenge.findUnique.mockResolvedValue(
         makeChallenge({ secretHash }),
@@ -226,30 +240,45 @@ describe('ChallengeService', () => {
         service.verify('challenge-1', 'wrong-secret'),
       ).rejects.toThrow(new BadRequestException('Invalid or expired code'));
 
-      expect(prisma.emailChallenge.update).toHaveBeenCalledWith({
-        where: { id: 'challenge-1' },
+      expect(prisma.emailChallenge.updateMany).toHaveBeenCalledTimes(1);
+      expect(prisma.emailChallenge.updateMany).toHaveBeenCalledWith({
+        where: {
+          id: 'challenge-1',
+          consumedAt: null,
+          attempts: { lt: 5 },
+          expiresAt: { gt: expect.any(Date) },
+        },
         data: { attempts: { increment: 1 } },
       });
     });
 
     it('marks the challenge consumed and returns it on a correct secret', async () => {
       const secretHash = await argon2.hash('correct-secret');
-      const challenge = makeChallenge({ secretHash });
-      prisma.emailChallenge.findUnique.mockResolvedValue(challenge);
-      prisma.emailChallenge.update.mockResolvedValue({
-        ...challenge,
-        consumedAt: new Date(),
-      });
+      prisma.emailChallenge.findUnique.mockResolvedValue(
+        makeChallenge({ secretHash }),
+      );
 
       const result = await service.verify('challenge-1', 'correct-secret');
 
-      const updateCall = prisma.emailChallenge.update.mock.calls[0][0] as {
-        where: { id: string };
-        data: { consumedAt: Date };
-      };
-      expect(updateCall.where).toEqual({ id: 'challenge-1' });
-      expect(updateCall.data.consumedAt).toBeInstanceOf(Date);
-      expect(result.consumedAt).not.toBeNull();
+      expect(prisma.emailChallenge.updateMany).toHaveBeenLastCalledWith({
+        where: { id: 'challenge-1', consumedAt: null },
+        data: { consumedAt: expect.any(Date) },
+      });
+      expect(result.consumedAt).toBeInstanceOf(Date);
+    });
+
+    it('rejects when another request consumed the challenge first', async () => {
+      const secretHash = await argon2.hash('correct-secret');
+      prisma.emailChallenge.findUnique.mockResolvedValue(
+        makeChallenge({ secretHash }),
+      );
+      prisma.emailChallenge.updateMany
+        .mockResolvedValueOnce({ count: 1 })
+        .mockResolvedValueOnce({ count: 0 });
+
+      await expect(
+        service.verify('challenge-1', 'correct-secret'),
+      ).rejects.toThrow(new BadRequestException('Invalid or expired code'));
     });
   });
 });

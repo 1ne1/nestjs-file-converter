@@ -110,6 +110,15 @@ describe('XmlParser', () => {
 describe('XmlSerializer', () => {
   const serializer = new XmlSerializer();
 
+  it('rejects keys that are not valid XML element names', () => {
+    expect(() => serializer.serialize({ '1a': 1 })).toThrow(
+      'not a valid XML element name',
+    );
+    expect(() => serializer.serialize({ a: [{ 'a b': 1 }] })).toThrow(
+      'not a valid XML element name',
+    );
+  });
+
   it('wraps a plain object under a literal <root> tag', () => {
     const buffer = serializer.serialize({ name: 'Alice' });
     expect(buffer.toString('utf-8')).toBe('<root><name>Alice</name></root>');

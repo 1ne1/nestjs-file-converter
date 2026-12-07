@@ -33,6 +33,8 @@ import { registerSchema } from './dto/register.dto';
 import type { RegisterDto } from './dto/register.dto';
 
 const ACCESS_TOKEN_MAX_AGE = 15 * 60;
+// Refresh token is only sent to the endpoints that need it.
+const REFRESH_COOKIE_PATH = '/auth/refresh';
 const REFRESH_TOKEN_MAX_AGE = 30 * 24 * 60 * 60;
 
 @Controller('auth')
@@ -154,6 +156,8 @@ export class AuthController {
   @Post('logout')
   logout(@Res({ passthrough: true }) res: FastifyReply) {
     res.clearCookie('access_token', { path: '/' });
+    res.clearCookie('refresh_token', { path: REFRESH_COOKIE_PATH });
+    // Clear the legacy site-wide refresh cookie issued before the path was narrowed.
     res.clearCookie('refresh_token', { path: '/' });
 
     return { success: true };
@@ -180,7 +184,7 @@ export class AuthController {
       httpOnly: true,
       secure,
       sameSite: 'lax',
-      path: '/',
+      path: REFRESH_COOKIE_PATH,
       maxAge: REFRESH_TOKEN_MAX_AGE,
     });
   }

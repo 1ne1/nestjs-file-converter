@@ -77,6 +77,18 @@ describe('TransformationController', () => {
       ).rejects.toBeInstanceOf(BadRequestException);
     });
 
+    it('rejects conversions where source and target formats are equal', async () => {
+      const req = buildRequest({
+        fields: { targetFormat: multipartField('csv') },
+      });
+      const res = buildReply();
+
+      await expect(
+        controller.convert(req as never, res as never),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(conversion.convert).not.toHaveBeenCalled();
+    });
+
     it('converts the file, records history without a saved file, and sets headers', async () => {
       const req = buildRequest();
       const res = buildReply();

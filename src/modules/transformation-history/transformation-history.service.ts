@@ -175,7 +175,18 @@ export class TransformationHistoryService {
       throw new NotFoundException();
     }
 
-    const stream = await this.storage.download(record.fileId);
+    let stream: NodeJS.ReadableStream;
+    try {
+      stream = await this.storage.download(record.fileId);
+    } catch (error) {
+      if (isMissingObjectError(error)) {
+        this.logger.warn(
+          `Stored file ${record.fileId} for history ${record.id} is missing from storage`,
+        );
+        throw new NotFoundException();
+      }
+      throw error;
+    }
     return {
       stream,
       contentType: record.fileContentType ?? 'application/octet-stream',
@@ -196,4 +207,14 @@ export class TransformationHistoryService {
       createdAt: row.createdAt,
     };
   }
+}
+
+function isMissingObjectError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    ('name' in error || 'Code' in error) &&
+    ((error as { name?: string }).name === 'NoSuchKey' ||
+      (error as { Code?: string }).Code === 'NoSuchKey')
+  );
 }
