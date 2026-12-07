@@ -1,9 +1,12 @@
 import { Controller, Get } from '@nestjs/common';
+import { SkipThrottle } from '@nestjs/throttler';
 import { HealthCheck } from '@nestjs/terminus';
 
 import { HealthService } from './health.service';
 import { ConfigService } from '@/core/config/config.service';
 
+// Probes hit this every few seconds from one IP; never rate-limit them.
+@SkipThrottle()
 @Controller('health')
 export class HealthController {
   constructor(

@@ -15,7 +15,6 @@ import {
   Patch,
   Post,
   Put,
-  Query,
   Req,
   Res,
   UseGuards,
@@ -26,13 +25,11 @@ import type { FastifyReply } from 'fastify';
 import { JwtAuthGuard } from '@/core/auth/jwt-auth.guard';
 import type { AuthenticatedRequest } from '@/core/auth/jwt-auth.guard';
 import {
-  confirmChallengeLinkSchema,
-  confirmChallengeOtpSchema,
+  challengeSecretOf,
+  confirmChallengeBodySchema,
 } from '@/core/challenge/dto/confirm-challenge.dto';
-import type {
-  ConfirmChallengeLinkDto,
-  ConfirmChallengeOtpDto,
-} from '@/core/challenge/dto/confirm-challenge.dto';
+import type { ConfirmChallengeBodyDto } from '@/core/challenge/dto/confirm-challenge.dto';
+import { sendConfirmPage } from '@/core/http/confirm-page';
 import { ConfigService } from '@/core/config/config.service';
 import { isFileTooLargeError } from '@/core/http/multipart-field';
 import { SENSITIVE_THROTTLE } from '@/core/throttler/sensitive-throttle';
@@ -210,38 +207,25 @@ export class UsersController {
   async confirmEmailChangeOtp(
     @Param('userId', ParseUUIDPipe) userId: string,
     @Req() req: AuthenticatedRequest,
-    @Body(new ZodValidationPipe(confirmChallengeOtpSchema))
-    dto: ConfirmChallengeOtpDto,
+    @Body(new ZodValidationPipe(confirmChallengeBodySchema))
+    dto: ConfirmChallengeBodyDto,
   ) {
     this.requireSelf(req, userId);
 
     const user = await this.usersService.confirmEmailChange(
       userId,
       dto.challengeId,
-      dto.code,
+      challengeSecretOf(dto),
     );
 
     return this.usersService.toSafeProfile(user);
   }
 
+  /** Inert interstitial: the link itself never changes state (see sendConfirmPage). */
   @Get(':userId/email-change/confirm')
   @Throttle(SENSITIVE_THROTTLE)
-  @UseGuards(JwtAuthGuard)
-  async confirmEmailChangeLink(
-    @Param('userId', ParseUUIDPipe) userId: string,
-    @Req() req: AuthenticatedRequest,
-    @Query(new ZodValidationPipe(confirmChallengeLinkSchema))
-    query: ConfirmChallengeLinkDto,
-  ) {
-    this.requireSelf(req, userId);
-
-    const user = await this.usersService.confirmEmailChange(
-      userId,
-      query.challengeId,
-      query.token,
-    );
-
-    return this.usersService.toSafeProfile(user);
+  emailChangePage(@Res({ passthrough: true }) res: FastifyReply) {
+    return sendConfirmPage(res, 'Confirm email change');
   }
 
   /**
@@ -283,8 +267,8 @@ export class UsersController {
   async confirmDeleteOtp(
     @Param('userId', ParseUUIDPipe) userId: string,
     @Req() req: AuthenticatedRequest,
-    @Body(new ZodValidationPipe(confirmChallengeOtpSchema))
-    dto: ConfirmChallengeOtpDto,
+    @Body(new ZodValidationPipe(confirmChallengeBodySchema))
+    dto: ConfirmChallengeBodyDto,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Res({ passthrough: true }) res: FastifyReply,
   ) {
@@ -293,7 +277,7 @@ export class UsersController {
     const { job } = await this.usersService.confirmSelfDelete(
       userId,
       dto.challengeId,
-      dto.code,
+      challengeSecretOf(dto),
       this.parseIdempotencyKey(idempotencyKey),
     );
     this.clearAuthCookies(res);
@@ -301,29 +285,11 @@ export class UsersController {
     return job;
   }
 
+  /** Inert interstitial: the link itself never changes state (see sendConfirmPage). */
   @Get(':userId/delete/confirm')
   @Throttle(SENSITIVE_THROTTLE)
-  @UseGuards(JwtAuthGuard)
-  @HttpCode(202)
-  async confirmDeleteLink(
-    @Param('userId', ParseUUIDPipe) userId: string,
-    @Req() req: AuthenticatedRequest,
-    @Query(new ZodValidationPipe(confirmChallengeLinkSchema))
-    query: ConfirmChallengeLinkDto,
-    @Headers('idempotency-key') idempotencyKey: string | undefined,
-    @Res({ passthrough: true }) res: FastifyReply,
-  ) {
-    this.requireSelf(req, userId);
-
-    const { job } = await this.usersService.confirmSelfDelete(
-      userId,
-      query.challengeId,
-      query.token,
-      this.parseIdempotencyKey(idempotencyKey),
-    );
-    this.clearAuthCookies(res);
-
-    return job;
+  deletePage(@Res({ passthrough: true }) res: FastifyReply) {
+    return sendConfirmPage(res, 'Confirm account deletion');
   }
 
   /** Admin view of a user's latest deletion job. */

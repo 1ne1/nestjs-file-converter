@@ -10,6 +10,7 @@ import {
 } from '@nestjs/common';
 import type { FastifyReply } from 'fastify';
 
+import { recordConversion } from '@/core/telemetry/metrics';
 import { JwtAuthGuard } from '@/core/auth/jwt-auth.guard';
 import type { AuthenticatedRequest } from '@/core/auth/jwt-auth.guard';
 import {
@@ -145,6 +146,13 @@ export class ImageTransformationController {
         background,
       });
     } catch (error) {
+      recordConversion({
+        type: 'image',
+        source: extFormat,
+        target: targetFormat,
+        status: 'error',
+        durationMs: Date.now() - startedAt,
+      });
       await this.history.record({
         userId: req.user.id,
         type: TransformationType.IMAGE,
@@ -158,6 +166,13 @@ export class ImageTransformationController {
       throw error;
     }
 
+    recordConversion({
+      type: 'image',
+      source: extFormat,
+      target: targetFormat,
+      status: 'success',
+      durationMs: Date.now() - startedAt,
+    });
     await this.history.record({
       userId: req.user.id,
       type: TransformationType.IMAGE,

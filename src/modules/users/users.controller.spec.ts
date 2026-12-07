@@ -279,7 +279,7 @@ describe('UsersController', () => {
         challengeId: 'c1',
         code: '123456',
       });
-      await controller.confirmEmailChangeLink(ME, buildRequest(ME), {
+      await controller.confirmEmailChangeOtp(ME, buildRequest(ME), {
         challengeId: 'c1',
         token: 't',
       });
@@ -292,7 +292,7 @@ describe('UsersController', () => {
         }),
       ).rejects.toBeInstanceOf(ForbiddenException);
       await expect(
-        controller.confirmEmailChangeLink(OTHER, buildRequest(ME), {
+        controller.confirmEmailChangeOtp(OTHER, buildRequest(ME), {
           challengeId: 'c1',
           token: 't',
         }),
@@ -353,8 +353,8 @@ describe('UsersController', () => {
       });
     });
 
-    it('confirms self-deletion via magic link', async () => {
-      await controller.confirmDeleteLink(
+    it('confirms self-deletion via magic link token', async () => {
+      await controller.confirmDeleteOtp(
         ME,
         buildRequest(ME),
         { challengeId: 'c2', token: 'tok' },
@@ -369,6 +369,14 @@ describe('UsersController', () => {
       );
     });
 
+    it('GET confirmation links render an inert page without side effects', () => {
+      const reply = { header: jest.fn() };
+      expect(controller.deletePage(reply as never)).toContain('<button');
+      expect(controller.emailChangePage(reply as never)).toContain('<button');
+      expect(usersService.confirmSelfDelete).not.toHaveBeenCalled();
+      expect(usersService.confirmEmailChange).not.toHaveBeenCalled();
+    });
+
     it('only the owner can confirm', async () => {
       await expect(
         controller.confirmDeleteOtp(
@@ -380,7 +388,7 @@ describe('UsersController', () => {
         ),
       ).rejects.toBeInstanceOf(ForbiddenException);
       await expect(
-        controller.confirmDeleteLink(
+        controller.confirmDeleteOtp(
           OTHER,
           buildRequest(ME),
           { challengeId: 'c', token: 't' },

@@ -15,3 +15,17 @@ export const confirmChallengeLinkSchema = z.object({
 export type ConfirmChallengeLinkDto = z.infer<
   typeof confirmChallengeLinkSchema
 >;
+
+/** POST body: the 6-digit OTP, or the magic-link token relayed by the page. */
+export const confirmChallengeBodySchema = z.union([
+  confirmChallengeOtpSchema,
+  confirmChallengeLinkSchema,
+]);
+
+export type ConfirmChallengeBodyDto = z.infer<
+  typeof confirmChallengeBodySchema
+>;
+
+export function challengeSecretOf(dto: ConfirmChallengeBodyDto): string {
+  return 'code' in dto ? dto.code : dto.token;
+}

@@ -26,6 +26,18 @@ export const configSchema = z.object({
   THROTTLE_GLOBAL_LIMIT: numberEnv(10),
   SENSITIVE_THROTTLE_LIMIT: numberEnv(5),
   SENSITIVE_THROTTLE_TTL_MS: numberEnv(60_000),
+  // Hop count, "true", or comma-separated proxy IPs/CIDRs; see parseTrustProxy.
+  TRUST_PROXY: z.string().optional(),
+  // OpenTelemetry (read straight from process.env in telemetry/tracing.ts, the
+  // exporter endpoint via the standard OTEL_EXPORTER_OTLP_ENDPOINT).
+  OTEL_ENABLED: booleanEnv(false),
+  OTEL_SERVICE_NAME: z.string().optional(),
+  OTEL_EXPORTER_OTLP_ENDPOINT: z.url().optional(),
+  LOG_LEVEL: z
+    .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])
+    .default('info'),
+  // Shared throttler counters; omit for per-instance in-memory counters.
+  REDIS_URL: z.url().optional(),
 
   CORS_ALLOWED_ORIGINS: z
     .string()

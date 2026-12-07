@@ -94,14 +94,14 @@ describe('AuthController', () => {
     });
   });
 
-  describe('confirmRegistrationLink', () => {
+  describe('confirmRegistrationOtp with a magic-link token', () => {
     it('delegates to authService.confirmRegistration with the token and sets cookies', async () => {
       authService.confirmRegistration.mockResolvedValue({
         user: { id: 'user-1', email: 'a@example.com' },
         tokens,
       });
 
-      const result = await controller.confirmRegistrationLink(
+      const result = await controller.confirmRegistrationOtp(
         { challengeId: 'chal-1', token: 'tok-1' },
         res as any,
       );
@@ -168,20 +168,38 @@ describe('AuthController', () => {
     });
   });
 
-  describe('confirmLoginLink', () => {
+  describe('confirmLoginOtp with a magic-link token', () => {
     it('delegates to authService.confirmLogin with the token and sets cookies', async () => {
       authService.confirmLogin.mockResolvedValue({
         user: { id: 'user-1', email: 'a@example.com' },
         tokens,
       });
 
-      const result = await controller.confirmLoginLink(
+      const result = await controller.confirmLoginOtp(
         { challengeId: 'chal-2', token: 'tok-2' },
         res as any,
       );
 
       expect(authService.confirmLogin).toHaveBeenCalledWith('chal-2', 'tok-2');
       expect(result).toEqual({ id: 'user-1', email: 'a@example.com' });
+    });
+  });
+
+  describe('GET confirmation pages', () => {
+    it('serve an inert page and never touch the auth service', () => {
+      const reply = { header: jest.fn() };
+      const html = controller.confirmLoginPage(reply as never);
+
+      expect(html).toContain('<button');
+      expect(reply.header).toHaveBeenCalledWith(
+        'Content-Type',
+        'text/html; charset=utf-8',
+      );
+      expect(authService.confirmLogin).not.toHaveBeenCalled();
+      expect(authService.confirmRegistration).not.toHaveBeenCalled();
+      expect(controller.confirmRegistrationPage(reply as never)).toContain(
+        'Confirm registration',
+      );
     });
   });
 

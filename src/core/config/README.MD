@@ -15,8 +15,8 @@ export class MyService {
   constructor(private readonly config: ConfigService) {}
 
   someMethod() {
-    const port = this.config.get('PORT');      // Type-safe, autocomplete works
-    const env = this.config.get('NODE_ENV');   // Returns 'development' | 'production'
+    const port = this.config.get('PORT'); // Type-safe, autocomplete works
+    const env = this.config.get('NODE_ENV'); // Returns 'development' | 'production'
   }
 }
 ```
@@ -29,7 +29,7 @@ export class MyService {
 export const configSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535),
   NODE_ENV: z.enum(['development', 'production']),
-  DATABASE_URL: z.url(),  // Add new option here
+  DATABASE_URL: z.url(), // Add new option here
 });
 ```
 

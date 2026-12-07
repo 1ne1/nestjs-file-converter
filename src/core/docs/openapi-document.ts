@@ -1,9 +1,6 @@
 import { z } from 'zod';
 
-import {
-  confirmChallengeLinkSchema,
-  confirmChallengeOtpSchema,
-} from '@/core/challenge/dto/confirm-challenge.dto';
+import { confirmChallengeBodySchema } from '@/core/challenge/dto/confirm-challenge.dto';
 import { loginSchema } from '@/modules/auth/dto/login.dto';
 import { registerSchema } from '@/modules/auth/dto/register.dto';
 import {
@@ -201,14 +198,17 @@ export function buildOpenApiDocument() {
         post: {
           tags: ['auth'],
           summary: 'Confirm registration via OTP',
-          requestBody: jsonBody(confirmChallengeOtpSchema, 'OTP confirmation'),
+          requestBody: jsonBody(
+            confirmChallengeBodySchema,
+            'OTP code, or the magic-link token relayed by the confirmation page',
+          ),
           responses: responses('200', 'Registration confirmed'),
         },
         get: {
           tags: ['auth'],
-          summary: 'Confirm registration via magic link',
-          parameters: queryParams(confirmChallengeLinkSchema),
-          responses: responses('200', 'Registration confirmed'),
+          summary:
+            'Confirm registration: magic-link landing page (HTML, no side effects; its button POSTs the token)',
+          responses: responses('200', 'HTML confirmation page'),
         },
       },
       '/auth/login': {
@@ -223,14 +223,17 @@ export function buildOpenApiDocument() {
         post: {
           tags: ['auth'],
           summary: 'Confirm login via OTP',
-          requestBody: jsonBody(confirmChallengeOtpSchema, 'OTP confirmation'),
+          requestBody: jsonBody(
+            confirmChallengeBodySchema,
+            'OTP code, or the magic-link token relayed by the confirmation page',
+          ),
           responses: responses('200', 'Login confirmed'),
         },
         get: {
           tags: ['auth'],
-          summary: 'Confirm login via magic link',
-          parameters: queryParams(confirmChallengeLinkSchema),
-          responses: responses('200', 'Login confirmed'),
+          summary:
+            'Confirm login: magic-link landing page (HTML, no side effects; its button POSTs the token)',
+          responses: responses('200', 'HTML confirmation page'),
         },
       },
       '/auth/refresh': {
@@ -403,18 +406,18 @@ export function buildOpenApiDocument() {
           summary: 'Confirm an email change via OTP',
           security: AUTH,
           parameters: [pathParam('userId', 'Must match the current user')],
-          requestBody: jsonBody(confirmChallengeOtpSchema, 'OTP confirmation'),
+          requestBody: jsonBody(
+            confirmChallengeBodySchema,
+            'OTP code, or the magic-link token relayed by the confirmation page',
+          ),
           responses: responses('200', 'Email changed', { forbidden: true }),
         },
         get: {
           tags: ['users'],
-          summary: 'Confirm an email change via magic link',
-          security: AUTH,
-          parameters: [
-            pathParam('userId', 'Must match the current user'),
-            ...queryParams(confirmChallengeLinkSchema),
-          ],
-          responses: responses('200', 'Email changed', { forbidden: true }),
+          summary:
+            'Confirm an email change: magic-link landing page (HTML, no side effects; its button POSTs the token)',
+          parameters: [pathParam('userId', 'Must match the current user')],
+          responses: responses('200', 'HTML confirmation page'),
         },
       },
       '/users/{userId}/delete/confirm': {
@@ -423,18 +426,18 @@ export function buildOpenApiDocument() {
           summary: 'Confirm self-deletion via OTP',
           security: AUTH,
           parameters: [pathParam('userId', 'Must match the current user')],
-          requestBody: jsonBody(confirmChallengeOtpSchema, 'OTP confirmation'),
+          requestBody: jsonBody(
+            confirmChallengeBodySchema,
+            'OTP code, or the magic-link token relayed by the confirmation page',
+          ),
           responses: responses('202', 'Deletion queued', { forbidden: true }),
         },
         get: {
           tags: ['users'],
-          summary: 'Confirm self-deletion via magic link',
-          security: AUTH,
-          parameters: [
-            pathParam('userId', 'Must match the current user'),
-            ...queryParams(confirmChallengeLinkSchema),
-          ],
-          responses: responses('202', 'Deletion queued', { forbidden: true }),
+          summary:
+            'Confirm self-deletion: magic-link landing page (HTML, no side effects; its button POSTs the token)',
+          parameters: [pathParam('userId', 'Must match the current user')],
+          responses: responses('200', 'HTML confirmation page'),
         },
       },
       '/admin/rbac/roles': {

@@ -3,7 +3,6 @@ import {
   Controller,
   Get,
   Post,
-  Query,
   Req,
   Res,
   UseGuards,
@@ -15,13 +14,11 @@ import { ConfigService } from '@/core/config/config.service';
 import { JwtAuthGuard } from '@/core/auth/jwt-auth.guard';
 import type { AuthenticatedRequest } from '@/core/auth/jwt-auth.guard';
 import {
-  confirmChallengeLinkSchema,
-  confirmChallengeOtpSchema,
+  challengeSecretOf,
+  confirmChallengeBodySchema,
 } from '@/core/challenge/dto/confirm-challenge.dto';
-import type {
-  ConfirmChallengeLinkDto,
-  ConfirmChallengeOtpDto,
-} from '@/core/challenge/dto/confirm-challenge.dto';
+import type { ConfirmChallengeBodyDto } from '@/core/challenge/dto/confirm-challenge.dto';
+import { sendConfirmPage } from '@/core/http/confirm-page';
 import { SENSITIVE_THROTTLE } from '@/core/throttler/sensitive-throttle';
 import { ZodValidationPipe } from '@/core/validation/zod-validation.pipe';
 
@@ -64,33 +61,24 @@ export class AuthController {
   @Post('register/confirm')
   @Throttle(SENSITIVE_THROTTLE)
   async confirmRegistrationOtp(
-    @Body(new ZodValidationPipe(confirmChallengeOtpSchema))
-    dto: ConfirmChallengeOtpDto,
+    @Body(new ZodValidationPipe(confirmChallengeBodySchema))
+    dto: ConfirmChallengeBodyDto,
     @Res({ passthrough: true }) res: FastifyReply,
   ) {
     const { user, tokens } = await this.authService.confirmRegistration(
       dto.challengeId,
-      dto.code,
+      challengeSecretOf(dto),
     );
     this.setAuthCookies(res, tokens);
 
     return { id: user.id, email: user.email };
   }
 
+  /** Inert interstitial: the link itself never changes state (see sendConfirmPage). */
   @Get('register/confirm')
   @Throttle(SENSITIVE_THROTTLE)
-  async confirmRegistrationLink(
-    @Query(new ZodValidationPipe(confirmChallengeLinkSchema))
-    query: ConfirmChallengeLinkDto,
-    @Res({ passthrough: true }) res: FastifyReply,
-  ) {
-    const { user, tokens } = await this.authService.confirmRegistration(
-      query.challengeId,
-      query.token,
-    );
-    this.setAuthCookies(res, tokens);
-
-    return { id: user.id, email: user.email };
+  confirmRegistrationPage(@Res({ passthrough: true }) res: FastifyReply) {
+    return sendConfirmPage(res, 'Confirm registration');
   }
 
   @Post('login')
@@ -113,33 +101,24 @@ export class AuthController {
   @Post('login/confirm')
   @Throttle(SENSITIVE_THROTTLE)
   async confirmLoginOtp(
-    @Body(new ZodValidationPipe(confirmChallengeOtpSchema))
-    dto: ConfirmChallengeOtpDto,
+    @Body(new ZodValidationPipe(confirmChallengeBodySchema))
+    dto: ConfirmChallengeBodyDto,
     @Res({ passthrough: true }) res: FastifyReply,
   ) {
     const { user, tokens } = await this.authService.confirmLogin(
       dto.challengeId,
-      dto.code,
+      challengeSecretOf(dto),
     );
     this.setAuthCookies(res, tokens);
 
     return { id: user.id, email: user.email };
   }
 
+  /** Inert interstitial: the link itself never changes state (see sendConfirmPage). */
   @Get('login/confirm')
   @Throttle(SENSITIVE_THROTTLE)
-  async confirmLoginLink(
-    @Query(new ZodValidationPipe(confirmChallengeLinkSchema))
-    query: ConfirmChallengeLinkDto,
-    @Res({ passthrough: true }) res: FastifyReply,
-  ) {
-    const { user, tokens } = await this.authService.confirmLogin(
-      query.challengeId,
-      query.token,
-    );
-    this.setAuthCookies(res, tokens);
-
-    return { id: user.id, email: user.email };
+  confirmLoginPage(@Res({ passthrough: true }) res: FastifyReply) {
+    return sendConfirmPage(res, 'Confirm login');
   }
 
   @Post('refresh')

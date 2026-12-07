@@ -11,6 +11,8 @@ import { HealthModule } from '@/core/health/health.module';
 import { MailModule } from '@/core/mail/mail.module';
 import { PaginationModule } from '@/core/pagination/pagination.module';
 import { StorageModule } from '@/core/storage/storage.module';
+import { CsrfModule } from '@/core/csrf/csrf.module';
+import { LoggerModule } from '@/core/logging/logger.module';
 import { ThrottlerModule } from '@/core/throttler/throttler.module';
 import { AuthModule } from '@/modules/auth/auth.module';
 import { ImageTransformationModule } from '@/modules/image-transformation/image-transformation.module';
@@ -22,6 +24,7 @@ import { UsersModule } from '@/modules/users/users.module';
 @Module({
   imports: [
     ConfigModule,
+    LoggerModule,
     DatabaseModule,
     HealthModule,
     StorageModule,
@@ -29,6 +32,7 @@ import { UsersModule } from '@/modules/users/users.module';
     ChallengeModule,
     PaginationModule,
     ThrottlerModule,
+    CsrfModule,
     ScheduleModule.forRoot(),
     RbacModule,
     JwtAuthModule,

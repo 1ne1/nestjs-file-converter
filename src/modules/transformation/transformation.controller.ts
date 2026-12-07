@@ -11,6 +11,7 @@ import {
 } from '@nestjs/common';
 import type { FastifyReply } from 'fastify';
 
+import { recordConversion } from '@/core/telemetry/metrics';
 import { JwtAuthGuard } from '@/core/auth/jwt-auth.guard';
 import type { AuthenticatedRequest } from '@/core/auth/jwt-auth.guard';
 import { ConfigService } from '@/core/config/config.service';
@@ -134,6 +135,13 @@ export class TransformationController {
         buffer,
       );
     } catch (error) {
+      recordConversion({
+        type: 'file',
+        source: sourceFormat,
+        target: targetFormat,
+        status: 'error',
+        durationMs: Date.now() - startedAt,
+      });
       await this.history.record({
         userId: req.user.id,
         type: TransformationType.FILE,
@@ -147,6 +155,13 @@ export class TransformationController {
       throw error;
     }
 
+    recordConversion({
+      type: 'file',
+      source: sourceFormat,
+      target: targetFormat,
+      status: 'success',
+      durationMs: Date.now() - startedAt,
+    });
     await this.history.record({
       userId: req.user.id,
       type: TransformationType.FILE,
