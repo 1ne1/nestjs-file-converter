@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
-import * as argon2 from 'argon2';
 
+import { SignedCursorService } from '@/core/pagination/signed-cursor.service';
 import {
   ChallengeMethod,
   ChallengePurpose,
@@ -10,58 +10,33 @@ import {
 
 import { UsersService } from './users.service';
 
-jest.mock('argon2');
-
-const mockedArgon2 = argon2 as jest.Mocked<typeof argon2>;
-
 function makeP2002() {
   return Object.assign(
     Object.create(Prisma.PrismaClientKnownRequestError.prototype),
-    {
-      code: 'P2002',
-      message: 'Unique constraint failed',
-    },
+    { code: 'P2002', message: 'Unique constraint failed' },
   );
 }
 
-function makeP2025() {
-  return Object.assign(
-    Object.create(Prisma.PrismaClientKnownRequestError.prototype),
-    {
-      code: 'P2025',
-      message: 'Record not found',
-    },
-  );
-}
+const buildUser = (overrides: Record<string, unknown> = {}) => ({
+  id: 'user-1',
+  email: 'alice@example.com',
+  passwordHash: 'hash',
+  displayName: 'Alice',
+  photoKey: null as string | null,
+  status: UserStatus.ACTIVE,
+  createdAt: new Date('2026-01-01T00:00:00.000Z'),
+  updatedAt: new Date('2026-01-02T00:00:00.000Z'),
+  ...overrides,
+});
 
 describe('UsersService', () => {
   let service: UsersService;
-  let adminInvariant: { guarded: jest.Mock };
-  let prisma: {
-    user: {
-      findUnique: jest.Mock;
-      create: jest.Mock;
-      update: jest.Mock;
-      findMany: jest.Mock;
-    };
-    userRole: { deleteMany: jest.Mock; create: jest.Mock };
-    role: { findUnique: jest.Mock };
-    $transaction: jest.Mock;
-  };
+  let prisma: any;
   let challenges: { create: jest.Mock; verify: jest.Mock };
   let mail: { sendMail: jest.Mock };
-
-  const buildUser = (overrides: Partial<Record<string, unknown>> = {}) => ({
-    id: 'user-1',
-    email: 'alice@example.com',
-    passwordHash: 'hashed',
-    name: null,
-    photo: null,
-    status: UserStatus.ACTIVE,
-    createdAt: new Date('2026-01-01T00:00:00.000Z'),
-    updatedAt: new Date('2026-01-02T00:00:00.000Z'),
-    ...overrides,
-  });
+  let adminInvariant: { guarded: jest.Mock };
+  let deletion: { start: jest.Mock };
+  let cursors: SignedCursorService;
 
   beforeEach(() => {
     prisma = {
@@ -71,7 +46,7 @@ describe('UsersService', () => {
         update: jest.fn(),
         findMany: jest.fn(),
       },
-      userRole: { deleteMany: jest.fn(), create: jest.fn() },
+      userRole: { create: jest.fn() },
       role: { findUnique: jest.fn().mockResolvedValue(null) },
       $transaction: jest.fn((fn: (tx: unknown) => Promise<unknown>) =>
         fn(prisma),
@@ -79,23 +54,21 @@ describe('UsersService', () => {
     };
     challenges = { create: jest.fn(), verify: jest.fn() };
     mail = { sendMail: jest.fn() };
-
-    mockedArgon2.hash.mockResolvedValue('random-hash');
-
     adminInvariant = {
       guarded: jest.fn((fn: (tx: unknown) => Promise<unknown>) => fn(prisma)),
     };
+    deletion = { start: jest.fn() };
+    cursors = new SignedCursorService({ get: () => 's'.repeat(32) } as never);
 
     service = new UsersService(
-      prisma as any,
-      challenges as any,
-      mail as any,
-      adminInvariant as any,
+      prisma,
+      challenges as never,
+      mail as never,
+      adminInvariant as never,
+      { get: () => 'http://localhost:3007' } as never,
+      cursors,
+      deletion as never,
     );
-  });
-
-  afterEach(() => {
-    jest.clearAllMocks();
   });
 
   describe('create', () => {
@@ -105,9 +78,6 @@ describe('UsersService', () => {
 
       await service.create('a@example.com', 'hash');
 
-      expect(prisma.role.findUnique).toHaveBeenCalledWith({
-        where: { name: 'user' },
-      });
       expect(prisma.userRole.create).toHaveBeenCalledWith({
         data: { userId: 'user-1', roleId: 'role-user' },
       });
@@ -115,7 +85,6 @@ describe('UsersService', () => {
 
     it('still creates the user when the default role has not been seeded', async () => {
       prisma.user.create.mockResolvedValue(buildUser());
-      prisma.role.findUnique.mockResolvedValue(null);
 
       await service.create('a@example.com', 'hash');
 
@@ -123,41 +92,42 @@ describe('UsersService', () => {
     });
   });
 
+  describe('lookups', () => {
+    it('finds by email and id', async () => {
+      prisma.user.findUnique.mockResolvedValue(buildUser());
+      await service.findByEmail('a@x.com');
+      await service.findById('user-1');
+      expect(prisma.user.findUnique).toHaveBeenCalledWith({
+        where: { email: 'a@x.com' },
+      });
+      expect(prisma.user.findUnique).toHaveBeenCalledWith({
+        where: { id: 'user-1' },
+      });
+    });
+  });
+
   describe('update', () => {
+    it('updates the user and returns it', async () => {
+      prisma.user.update.mockResolvedValue(buildUser({ displayName: 'Bob' }));
+
+      const result = await service.update('user-1', { displayName: 'Bob' });
+
+      expect(result.displayName).toBe('Bob');
+      expect(adminInvariant.guarded).not.toHaveBeenCalled();
+    });
+
     it('runs status downgrades inside the last-admin guard', async () => {
       prisma.user.update.mockResolvedValue(
         buildUser({ status: UserStatus.BLOCKED }),
       );
 
-      await service.update('user-1', { status: UserStatus.BLOCKED });
+      await service.update('user-1', { status: UserStatus.BLOCKED }, 'admin');
 
       expect(adminInvariant.guarded).toHaveBeenCalled();
     });
 
-    it('does not take the guard for non-status updates', async () => {
-      prisma.user.update.mockResolvedValue(buildUser());
-
-      await service.update('user-1', { name: 'x' });
-
-      expect(adminInvariant.guarded).not.toHaveBeenCalled();
-    });
-
-    it('updates the user and returns it', async () => {
-      const updated = buildUser({ name: 'Alice' });
-      prisma.user.update.mockResolvedValue(updated);
-
-      const result = await service.update('user-1', { name: 'Alice' });
-
-      expect(prisma.user.update).toHaveBeenCalledWith({
-        where: { id: 'user-1' },
-        data: { name: 'Alice' },
-      });
-      expect(result).toBe(updated);
-    });
-
-    it('maps a P2002 error to ConflictException', async () => {
+    it('maps a unique-email violation to 409', async () => {
       prisma.user.update.mockRejectedValue(makeP2002());
-
       await expect(
         service.update('user-1', { email: 'taken@example.com' }),
       ).rejects.toThrow(ConflictException);
@@ -165,311 +135,265 @@ describe('UsersService', () => {
 
     it('rethrows unrelated errors', async () => {
       prisma.user.update.mockRejectedValue(new Error('boom'));
-
-      await expect(service.update('user-1', { name: 'Alice' })).rejects.toThrow(
-        'boom',
-      );
+      await expect(
+        service.update('user-1', { displayName: 'x' }),
+      ).rejects.toThrow('boom');
     });
   });
 
-  describe('initiateEmailChange', () => {
-    it('throws ConflictException when the new email is already taken', async () => {
-      prisma.user.findUnique.mockResolvedValue(
-        buildUser({ email: 'taken@example.com' }),
-      );
-
+  describe('email change', () => {
+    it('rejects an address that is already registered', async () => {
+      prisma.user.findUnique.mockResolvedValue(buildUser());
       await expect(
         service.initiateEmailChange('user-1', 'taken@example.com'),
       ).rejects.toThrow(ConflictException);
     });
 
-    it('creates an EMAIL_CHANGE challenge addressed to the new email and sends the code', async () => {
+    it('creates an OTP challenge for the new address and mails the code', async () => {
       prisma.user.findUnique.mockResolvedValue(null);
       challenges.create.mockResolvedValue({
-        challengeId: 'chal-1',
-        secret: '111111',
+        challengeId: 'c1',
+        secret: '123456',
       });
 
-      const result = await service.initiateEmailChange(
-        'user-1',
-        'new@example.com',
-      );
+      const result = await service.initiateEmailChange('user-1', 'new@x.com');
 
+      expect(result).toEqual({ challengeId: 'c1' });
       expect(challenges.create).toHaveBeenCalledWith({
         purpose: ChallengePurpose.EMAIL_CHANGE,
         method: ChallengeMethod.OTP,
-        email: 'new@example.com',
+        email: 'new@x.com',
         userId: 'user-1',
       });
       expect(mail.sendMail).toHaveBeenCalledWith(
         expect.objectContaining({
-          to: 'new@example.com',
-          text: expect.stringContaining('111111'),
+          to: 'new@x.com',
+          text: expect.stringContaining('123456'),
         }),
       );
-      expect(result).toEqual({ challengeId: 'chal-1' });
-    });
-  });
-
-  describe('confirmEmailChange', () => {
-    it('throws BadRequestException when the challenge purpose is wrong', async () => {
-      challenges.verify.mockResolvedValue({
-        purpose: ChallengePurpose.REGISTRATION,
-        userId: 'user-1',
-        email: 'new@example.com',
-      });
-
-      await expect(
-        service.confirmEmailChange('user-1', 'chal-1', '111111'),
-      ).rejects.toThrow(BadRequestException);
     });
 
-    it('throws BadRequestException when the challenge belongs to a different user', async () => {
-      challenges.verify.mockResolvedValue({
-        purpose: ChallengePurpose.EMAIL_CHANGE,
-        userId: 'someone-else',
-        email: 'new@example.com',
-      });
-
-      await expect(
-        service.confirmEmailChange('user-1', 'chal-1', '111111'),
-      ).rejects.toThrow(BadRequestException);
-    });
-
-    it('applies the email change on success', async () => {
+    it('applies the new email once the challenge verifies', async () => {
       challenges.verify.mockResolvedValue({
         purpose: ChallengePurpose.EMAIL_CHANGE,
         userId: 'user-1',
-        email: 'new@example.com',
+        email: 'new@x.com',
       });
-      const updated = buildUser({ email: 'new@example.com' });
-      prisma.user.update.mockResolvedValue(updated);
+      prisma.user.update.mockResolvedValue(buildUser({ email: 'new@x.com' }));
 
-      const result = await service.confirmEmailChange(
-        'user-1',
-        'chal-1',
-        '111111',
-      );
+      const user = await service.confirmEmailChange('user-1', 'c1', '123456');
 
-      expect(prisma.user.update).toHaveBeenCalledWith({
-        where: { id: 'user-1' },
-        data: { email: 'new@example.com' },
-      });
-      expect(result).toBe(updated);
+      expect(user.email).toBe('new@x.com');
+    });
+
+    it.each([
+      { purpose: ChallengePurpose.LOGIN, userId: 'user-1' },
+      { purpose: ChallengePurpose.EMAIL_CHANGE, userId: 'someone-else' },
+    ])('rejects a challenge for the wrong purpose/user %#', async (c) => {
+      challenges.verify.mockResolvedValue({ ...c, email: 'new@x.com' });
+      await expect(
+        service.confirmEmailChange('user-1', 'c1', 'x'),
+      ).rejects.toThrow(BadRequestException);
     });
   });
 
-  describe('initiateSelfDelete', () => {
-    it('creates a SELF_DELETE challenge and sends a code to the account email', async () => {
+  describe('self delete', () => {
+    it('mails a confirmation code', async () => {
       challenges.create.mockResolvedValue({
-        challengeId: 'chal-2',
-        secret: '222222',
+        challengeId: 'c1',
+        secret: '654321',
       });
 
-      const result = await service.initiateSelfDelete(
-        'user-1',
-        'alice@example.com',
-      );
+      const result = await service.initiateSelfDelete('user-1', 'a@x.com');
 
-      expect(challenges.create).toHaveBeenCalledWith({
+      expect(result).toEqual({ challengeId: 'c1' });
+      expect(challenges.create).toHaveBeenCalledWith(
+        expect.objectContaining({ purpose: ChallengePurpose.SELF_DELETE }),
+      );
+      expect(mail.sendMail).toHaveBeenCalled();
+    });
+
+    it('queues the erasure job once the challenge verifies', async () => {
+      challenges.verify.mockResolvedValue({
         purpose: ChallengePurpose.SELF_DELETE,
-        method: ChallengeMethod.OTP,
-        email: 'alice@example.com',
         userId: 'user-1',
       });
-      expect(mail.sendMail).toHaveBeenCalledWith(
-        expect.objectContaining({
-          to: 'alice@example.com',
-          text: expect.stringContaining('222222'),
-        }),
-      );
-      expect(result).toEqual({ challengeId: 'chal-2' });
-    });
-  });
+      deletion.start.mockResolvedValue({ job: { jobId: 'j1' }, created: true });
 
-  describe('confirmSelfDelete', () => {
-    it('throws BadRequestException when the challenge purpose is wrong', async () => {
+      const result = await service.confirmSelfDelete(
+        'user-1',
+        'c1',
+        'x',
+        'key-1',
+      );
+
+      expect(deletion.start).toHaveBeenCalledWith('user-1', 'user-1', 'key-1');
+      expect(result.job.jobId).toBe('j1');
+    });
+
+    it('rejects a challenge of another purpose or user', async () => {
       challenges.verify.mockResolvedValue({
         purpose: ChallengePurpose.LOGIN,
         userId: 'user-1',
       });
-
       await expect(
-        service.confirmSelfDelete('user-1', 'chal-2', '222222'),
+        service.confirmSelfDelete('user-1', 'c1', 'x'),
       ).rejects.toThrow(BadRequestException);
-    });
-
-    it('throws BadRequestException when the challenge belongs to a different user', async () => {
-      challenges.verify.mockResolvedValue({
-        purpose: ChallengePurpose.SELF_DELETE,
-        userId: 'someone-else',
-      });
-
-      await expect(
-        service.confirmSelfDelete('user-1', 'chal-2', '222222'),
-      ).rejects.toThrow(BadRequestException);
-    });
-
-    it('calls remove() on success', async () => {
-      challenges.verify.mockResolvedValue({
-        purpose: ChallengePurpose.SELF_DELETE,
-        userId: 'user-1',
-      });
-      prisma.user.update.mockResolvedValue(
-        buildUser({ status: UserStatus.DELETED }),
-      );
-      prisma.userRole.deleteMany.mockResolvedValue({ count: 0 });
-
-      await service.confirmSelfDelete('user-1', 'chal-2', '222222');
-
-      expect(prisma.user.update).toHaveBeenCalledWith(
-        expect.objectContaining({ where: { id: 'user-1' } }),
-      );
-      expect(prisma.userRole.deleteMany).toHaveBeenCalledWith({
-        where: { userId: 'user-1' },
-      });
+      expect(deletion.start).not.toHaveBeenCalled();
     });
   });
 
-  describe('remove', () => {
-    it('anonymizes the user fields and clears role assignments', async () => {
-      prisma.user.update.mockResolvedValue(
-        buildUser({ status: UserStatus.DELETED }),
+  describe('toSafeProfile', () => {
+    it('exposes exactly the seven canonical fields', () => {
+      const profile = service.toSafeProfile(buildUser() as never);
+
+      expect(Object.keys(profile).sort()).toEqual([
+        'createdAt',
+        'displayName',
+        'email',
+        'id',
+        'photoUrl',
+        'status',
+        'updatedAt',
+      ]);
+      expect(profile.photoUrl).toBeNull();
+    });
+
+    it('builds a cache-busting proxied photo URL, never the storage key', () => {
+      const profile = service.toSafeProfile(
+        buildUser({ photoKey: 'avatars/user-1/secret.webp' }) as never,
       );
-      prisma.userRole.deleteMany.mockResolvedValue({ count: 2 });
 
-      await service.remove('user-1');
-
-      expect(prisma.user.update).toHaveBeenCalledWith({
-        where: { id: 'user-1' },
-        data: {
-          email: 'deleted-user-1@deleted.local',
-          name: null,
-          passwordHash: 'random-hash',
-          status: UserStatus.DELETED,
-        },
-      });
-      expect(prisma.userRole.deleteMany).toHaveBeenCalledWith({
-        where: { userId: 'user-1' },
-      });
-    });
-  });
-
-  describe('toSelfProfile / toPublicProfile', () => {
-    it('shapes the self profile with all non-sensitive fields', () => {
-      const user = buildUser({ name: 'Alice' });
-
-      expect(service.toSelfProfile(user as any)).toEqual({
-        id: 'user-1',
-        email: 'alice@example.com',
-        name: 'Alice',
-        photo: null,
-        status: UserStatus.ACTIVE,
-        createdAt: user.createdAt,
-        updatedAt: user.updatedAt,
-      });
-    });
-
-    it('shapes the public profile with only id/email/photo/status', () => {
-      const user = buildUser({ name: 'Alice' });
-
-      expect(service.toPublicProfile(user as any)).toEqual({
-        id: 'user-1',
-        email: 'alice@example.com',
-        photo: null,
-        status: UserStatus.ACTIVE,
-      });
+      expect(profile.photoUrl).toBe(
+        `http://localhost:3007/users/user-1/photo?v=${new Date('2026-01-02T00:00:00.000Z').getTime()}`,
+      );
+      expect(JSON.stringify(profile)).not.toContain('secret.webp');
     });
   });
 
   describe('list', () => {
-    it('builds the where clause from status and q, and paginates without a cursor', async () => {
-      const users = [buildUser({ id: 'u1' }), buildUser({ id: 'u2' })];
-      prisma.user.findMany.mockResolvedValue(users);
+    const params = {
+      limit: 2,
+      sort: 'createdAt' as const,
+      order: 'desc' as const,
+    };
+    const row = (id: string, createdAt: string) =>
+      buildUser({ id, createdAt: new Date(createdAt) });
 
-      const result = await service.list({
-        limit: 2,
-        status: UserStatus.ACTIVE,
-        q: 'ali',
-        sort: 'createdAt',
-        order: 'desc',
-      });
+    it('orders by the sort column with an id tiebreaker and bounds by snapshot', async () => {
+      prisma.user.findMany.mockResolvedValue([]);
 
-      expect(prisma.user.findMany).toHaveBeenCalledWith({
-        where: {
-          status: UserStatus.ACTIVE,
-          OR: [
-            { email: { contains: 'ali', mode: 'insensitive' } },
-            { name: { contains: 'ali', mode: 'insensitive' } },
-          ],
-        },
-        select: {
-          id: true,
-          email: true,
-          name: true,
-          photo: true,
-          status: true,
-          createdAt: true,
-        },
-        orderBy: { createdAt: 'desc' },
-        take: 3,
-      });
-      expect(result.items).toHaveLength(2);
+      const result = await service.list(params);
+
+      const args = prisma.user.findMany.mock.calls[0][0];
+      expect(args.orderBy).toEqual([{ createdAt: 'desc' }, { id: 'desc' }]);
+      expect(args.take).toBe(3);
+      expect(args.where.createdAt.lte).toBeInstanceOf(Date);
       expect(result.nextCursor).toBeNull();
+      expect(new Date(result.snapshotAt).getTime()).not.toBeNaN();
     });
 
-    it('passes cursor/skip when a cursor is given', async () => {
-      prisma.user.findMany.mockResolvedValue([buildUser()]);
+    it('returns a signed cursor positioned on the last row of the page', async () => {
+      prisma.user.findMany.mockResolvedValue([
+        row('c', '2026-03-01T00:00:00.000Z'),
+        row('b', '2026-02-01T00:00:00.000Z'),
+        row('a', '2026-01-01T00:00:00.000Z'),
+      ]);
 
-      await service.list({
-        limit: 20,
-        cursor: 'cursor-id',
-        sort: 'email',
-        order: 'asc',
+      const result = await service.list(params);
+
+      expect(result.items.map((i) => i.id)).toEqual(['c', 'b']);
+      expect(cursors.decode(result.nextCursor!)).toMatchObject({
+        v: '2026-02-01T00:00:00.000Z',
+        i: 'b',
+        k: 'createdAt:desc',
+      });
+    });
+
+    it('continues strictly after the cursor and keeps the original snapshot', async () => {
+      prisma.user.findMany.mockResolvedValue([]);
+      const cursor = cursors.encode({
+        v: '2026-02-01T00:00:00.000Z',
+        i: 'b',
+        s: '2026-04-01T00:00:00.000Z',
+        k: 'createdAt:desc',
       });
 
-      expect(prisma.user.findMany).toHaveBeenCalledWith(
-        expect.objectContaining({ cursor: { id: 'cursor-id' }, skip: 1 }),
+      const result = await service.list({ ...params, cursor });
+
+      const where = prisma.user.findMany.mock.calls[0][0].where;
+      const at = new Date('2026-02-01T00:00:00.000Z');
+      expect(where.createdAt.lte).toEqual(new Date('2026-04-01T00:00:00.000Z'));
+      expect(where.AND).toEqual([
+        { OR: [{ createdAt: { lt: at } }, { createdAt: at, id: { lt: 'b' } }] },
+      ]);
+      expect(result.snapshotAt).toBe('2026-04-01T00:00:00.000Z');
+    });
+
+    it('supports ascending email keyset', async () => {
+      prisma.user.findMany.mockResolvedValue([]);
+      const cursor = cursors.encode({
+        v: 'b@x.com',
+        i: 'b',
+        s: '2026-04-01T00:00:00.000Z',
+        k: 'email:asc',
+      });
+
+      await service.list({ limit: 2, sort: 'email', order: 'asc', cursor });
+
+      expect(prisma.user.findMany.mock.calls[0][0].where.AND).toEqual([
+        {
+          OR: [
+            { email: { gt: 'b@x.com' } },
+            { email: 'b@x.com', id: { gt: 'b' } },
+          ],
+        },
+      ]);
+    });
+
+    it.each([
+      ['forged', 'nope'],
+      [
+        'issued for another sort',
+        undefined, // built below
+      ],
+    ])('rejects a %s cursor', async (_label, raw) => {
+      const cursor =
+        raw ??
+        cursors.encode({
+          v: 'x',
+          i: 'b',
+          s: '2026-04-01T00:00:00.000Z',
+          k: 'email:asc',
+        });
+      await expect(service.list({ ...params, cursor })).rejects.toThrow(
+        BadRequestException,
       );
     });
 
-    it('sets nextCursor and trims the extra row when there are more results', async () => {
-      const users = [
-        buildUser({ id: 'u1' }),
-        buildUser({ id: 'u2' }),
-        buildUser({ id: 'u3' }),
-      ];
-      prisma.user.findMany.mockResolvedValue(users);
-
-      const result = await service.list({
-        limit: 2,
-        sort: 'createdAt',
-        order: 'desc',
+    it('rejects a cursor with an unparsable date', async () => {
+      const cursor = cursors.encode({
+        v: 'not-a-date',
+        i: 'b',
+        s: '2026-04-01T00:00:00.000Z',
+        k: 'createdAt:desc',
       });
-
-      expect(result.items).toHaveLength(2);
-      expect(result.nextCursor).toBe('u2');
+      await expect(service.list({ ...params, cursor })).rejects.toThrow(
+        BadRequestException,
+      );
     });
 
-    it('maps a P2025 error to BadRequestException (invalid cursor)', async () => {
-      prisma.user.findMany.mockRejectedValue(makeP2025());
+    it('applies status and case-insensitive search filters', async () => {
+      prisma.user.findMany.mockResolvedValue([]);
 
-      await expect(
-        service.list({
-          limit: 20,
-          cursor: 'bogus',
-          sort: 'createdAt',
-          order: 'desc',
-        }),
-      ).rejects.toThrow(BadRequestException);
-    });
+      await service.list({ ...params, q: 'ali', status: UserStatus.BLOCKED });
 
-    it('rethrows unrelated errors from findMany', async () => {
-      prisma.user.findMany.mockRejectedValue(new Error('db down'));
-
-      await expect(
-        service.list({ limit: 20, sort: 'createdAt', order: 'desc' }),
-      ).rejects.toThrow('db down');
+      const where = prisma.user.findMany.mock.calls[0][0].where;
+      expect(where.status).toBe(UserStatus.BLOCKED);
+      expect(where.OR).toEqual([
+        { email: { contains: 'ali', mode: 'insensitive' } },
+        { displayName: { contains: 'ali', mode: 'insensitive' } },
+      ]);
     });
   });
 });

@@ -1,7 +1,8 @@
-import { NotFoundException } from '@nestjs/common';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 
 import { ConfigService } from '@/core/config/config.service';
 import { PrismaService } from '@/core/database/prisma.service';
+import { SignedCursorService } from '@/core/pagination/signed-cursor.service';
 import { StorageService } from '@/core/storage/storage.service';
 import {
   TransformationStatus,
@@ -20,6 +21,7 @@ describe('TransformationHistoryService', () => {
   };
   let storage: { upload: jest.Mock; download: jest.Mock; delete: jest.Mock };
   let config: { get: jest.Mock };
+  let cursors: SignedCursorService;
   let service: TransformationHistoryService;
 
   beforeEach(() => {
@@ -38,11 +40,15 @@ describe('TransformationHistoryService', () => {
       delete: jest.fn(),
     };
     config = { get: jest.fn().mockReturnValue(90) };
+    cursors = new SignedCursorService({
+      get: () => 'c'.repeat(32),
+    } as never);
 
     service = new TransformationHistoryService(
       prisma as unknown as PrismaService,
       storage as unknown as StorageService,
       config as unknown as ConfigService,
+      cursors,
     );
 
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -202,6 +208,7 @@ describe('TransformationHistoryService', () => {
             status: TransformationStatus.ERROR,
             createdAt: { gte: createdAtFrom, lte: createdAtTo },
           },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         }),
       );
     });
@@ -209,14 +216,36 @@ describe('TransformationHistoryService', () => {
     it('applies the cursor when provided', async () => {
       prisma.transformationHistory.findMany.mockResolvedValue([]);
 
-      await service.list({ userId: 'user-1', limit: 20, cursor: 'row-9' });
+      const at = new Date('2026-01-02T03:04:05.000Z');
+      const cursor = cursors.encode({ c: at.toISOString(), i: 'row-9' });
+
+      await service.list({ userId: 'user-1', limit: 20, cursor });
 
       expect(prisma.transformationHistory.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
-          cursor: { id: 'row-9' },
-          skip: 1,
+          where: expect.objectContaining({
+            AND: [
+              {
+                OR: [
+                  { createdAt: { lt: at } },
+                  { createdAt: at, id: { lt: 'row-9' } },
+                ],
+              },
+            ],
+          }),
         }),
       );
+    });
+
+    it('rejects a forged or malformed cursor', async () => {
+      await expect(
+        service.list({ userId: 'user-1', limit: 20, cursor: 'forged' }),
+      ).rejects.toThrow(BadRequestException);
+
+      const noPosition = cursors.encode({ c: 'not-a-date', i: 'x' });
+      await expect(
+        service.list({ userId: 'user-1', limit: 20, cursor: noPosition }),
+      ).rejects.toThrow(BadRequestException);
     });
 
     it('returns nextCursor null and all items when there are fewer rows than the limit', async () => {
@@ -241,7 +270,10 @@ describe('TransformationHistoryService', () => {
 
       expect(result.items).toHaveLength(2);
       expect(result.items.map((item) => item.id)).toEqual(['a', 'b']);
-      expect(result.nextCursor).toBe('b');
+      expect(cursors.decode(result.nextCursor!)).toEqual({
+        c: rows[1].createdAt.toISOString(),
+        i: 'b',
+      });
     });
 
     it('marks hasSavedFile true only when fileId is present and not expired', async () => {
@@ -328,6 +360,32 @@ describe('TransformationHistoryService', () => {
       expect(storage.download).toHaveBeenCalledWith('key-1');
       expect(result.stream).toBe(fakeStream);
       expect(result.contentType).toBe('application/json');
+    });
+
+    it('maps a missing storage object (NoSuchKey) to 404', async () => {
+      storage.download.mockRejectedValue(
+        Object.assign(new Error('gone'), { name: 'NoSuchKey' }),
+      );
+
+      await expect(
+        service.getFileStream({
+          ...baseRecord,
+          fileId: 'key-1',
+          expiresAt: new Date(Date.now() + 86400000),
+        } as never),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('rethrows other storage errors', async () => {
+      storage.download.mockRejectedValue(new Error('network'));
+
+      await expect(
+        service.getFileStream({
+          ...baseRecord,
+          fileId: 'key-1',
+          expiresAt: new Date(Date.now() + 86400000),
+        } as never),
+      ).rejects.toThrow('network');
     });
 
     it('falls back to application/octet-stream when fileContentType is missing', async () => {

@@ -1,397 +1,409 @@
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+  PayloadTooLargeException,
+} from '@nestjs/common';
+
+import type { AuthenticatedRequest } from '@/core/auth/jwt-auth.guard';
+import { UserStatus } from '@/generated/prisma/client';
 
 import { UsersController } from './users.controller';
 
-describe('UsersController', () => {
-  let controller: UsersController;
-  let usersService: {
-    list: jest.Mock;
-    findById: jest.Mock;
-    toSelfProfile: jest.Mock;
-    toPublicProfile: jest.Mock;
-    update: jest.Mock;
-    initiateEmailChange: jest.Mock;
-    confirmEmailChange: jest.Mock;
-    initiateSelfDelete: jest.Mock;
-    confirmSelfDelete: jest.Mock;
-    remove: jest.Mock;
-  };
-  let rbac: { hasPermission: jest.Mock };
-  let res: { status: jest.Mock; clearCookie: jest.Mock };
+const ME = '11111111-1111-4111-8111-111111111111';
+const OTHER = '22222222-2222-4222-8222-222222222222';
 
-  const selfUser = { id: 'user-1', email: 'self@example.com' };
-  const otherUser = { id: 'user-2', email: 'other@example.com' };
+function buildRequest(
+  id: string,
+  file?: () => Promise<unknown>,
+): AuthenticatedRequest {
+  return {
+    user: { id, email: 'me@example.com' },
+    file: file ?? jest.fn(),
+  } as unknown as AuthenticatedRequest;
+}
+
+const user = (overrides: Record<string, unknown> = {}) => ({
+  id: OTHER,
+  email: 'o@example.com',
+  status: UserStatus.ACTIVE,
+  photoKey: null,
+  ...overrides,
+});
+
+describe('UsersController', () => {
+  let usersService: Record<string, jest.Mock>;
+  let rbac: { hasPermission: jest.Mock };
+  let photos: Record<string, jest.Mock>;
+  let deletion: Record<string, jest.Mock>;
+  let controller: UsersController;
+  let res: { header: jest.Mock; clearCookie: jest.Mock };
 
   beforeEach(() => {
     usersService = {
-      list: jest.fn(),
       findById: jest.fn(),
-      toSelfProfile: jest.fn().mockReturnValue({ id: 'user-1', full: true }),
-      toPublicProfile: jest.fn().mockReturnValue({ id: 'user-1', full: false }),
       update: jest.fn(),
-      initiateEmailChange: jest.fn(),
-      confirmEmailChange: jest.fn(),
-      initiateSelfDelete: jest.fn(),
-      confirmSelfDelete: jest.fn(),
-      remove: jest.fn(),
+      toSafeProfile: jest.fn((u: unknown) => ({ safe: u })),
+      initiateEmailChange: jest.fn().mockResolvedValue({ challengeId: 'c1' }),
+      confirmEmailChange: jest.fn().mockResolvedValue({ id: ME }),
+      initiateSelfDelete: jest.fn().mockResolvedValue({ challengeId: 'c2' }),
+      confirmSelfDelete: jest
+        .fn()
+        .mockResolvedValue({ job: { jobId: 'job-1' }, created: true }),
     };
-    rbac = { hasPermission: jest.fn() };
-    res = { status: jest.fn(), clearCookie: jest.fn() };
+    rbac = { hasPermission: jest.fn().mockResolvedValue(true) };
+    photos = {
+      replace: jest.fn().mockResolvedValue({ id: ME }),
+      remove: jest.fn().mockResolvedValue({ id: ME }),
+      open: jest.fn().mockResolvedValue('photo-stream'),
+    };
+    deletion = {
+      start: jest.fn().mockResolvedValue({ job: { jobId: 'job-9' } }),
+      getStatus: jest.fn().mockResolvedValue({ status: 'deleting' }),
+    };
+    res = { header: jest.fn(), clearCookie: jest.fn() };
 
-    controller = new UsersController(usersService as any, rbac as any);
-  });
-
-  describe('list', () => {
-    it('throws ForbiddenException without the users.list permission', async () => {
-      rbac.hasPermission.mockResolvedValue(false);
-
-      await expect(
-        controller.list({ user: selfUser } as any, {} as any),
-      ).rejects.toThrow(ForbiddenException);
-    });
-
-    it('returns the service result when permitted', async () => {
-      rbac.hasPermission.mockResolvedValue(true);
-      usersService.list.mockResolvedValue({ items: [], nextCursor: null });
-
-      const query = { limit: 20, sort: 'createdAt', order: 'desc' } as any;
-      const result = await controller.list({ user: selfUser } as any, query);
-
-      expect(usersService.list).toHaveBeenCalledWith(query);
-      expect(result).toEqual({ items: [], nextCursor: null });
-    });
+    controller = new UsersController(
+      usersService as never,
+      rbac as never,
+      photos as never,
+      deletion as never,
+      { get: () => 1024 } as never,
+    );
   });
 
   describe('getProfile', () => {
-    it('returns the self profile without checking permissions when viewing self', async () => {
-      usersService.findById.mockResolvedValue({ id: 'user-1' });
+    it('returns the safe profile for self without a permission check', async () => {
+      usersService.findById.mockResolvedValue(user({ id: ME }));
 
-      const result = await controller.getProfile('user-1', {
-        user: selfUser,
-      } as any);
+      const result = await controller.getProfile(ME, buildRequest(ME));
 
+      expect(result).toEqual({ safe: user({ id: ME }) });
       expect(rbac.hasPermission).not.toHaveBeenCalled();
-      expect(usersService.toSelfProfile).toHaveBeenCalled();
-      expect(result).toEqual({ id: 'user-1', full: true });
     });
 
-    it('throws ForbiddenException for another user without users.read, even for a nonexistent target', async () => {
+    it('requires users@read_any for another user', async () => {
       rbac.hasPermission.mockResolvedValue(false);
-
       await expect(
-        controller.getProfile('nonexistent-id', { user: selfUser } as any),
-      ).rejects.toThrow(ForbiddenException);
-      expect(usersService.findById).not.toHaveBeenCalled();
+        controller.getProfile(OTHER, buildRequest(ME)),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(rbac.hasPermission).toHaveBeenCalledWith(ME, 'users@read_any');
     });
 
-    it('throws NotFoundException for a permitted viewer when the target does not exist', async () => {
-      rbac.hasPermission.mockResolvedValue(true);
+    it('404s for an unknown user', async () => {
       usersService.findById.mockResolvedValue(null);
-
       await expect(
-        controller.getProfile('user-2', { user: selfUser } as any),
-      ).rejects.toThrow(NotFoundException);
-    });
-
-    it('returns the public profile for a permitted viewer of another user', async () => {
-      rbac.hasPermission.mockResolvedValue(true);
-      usersService.findById.mockResolvedValue({ id: 'user-2' });
-
-      const result = await controller.getProfile('user-2', {
-        user: selfUser,
-      } as any);
-
-      expect(usersService.toPublicProfile).toHaveBeenCalled();
-      expect(result).toEqual({ id: 'user-1', full: false });
+        controller.getProfile(OTHER, buildRequest(ME)),
+      ).rejects.toBeInstanceOf(NotFoundException);
     });
   });
 
   describe('updateProfile', () => {
-    it('allows self to update an allowed field', async () => {
-      usersService.findById.mockResolvedValue({ id: 'user-1' });
-      usersService.update.mockResolvedValue({ id: 'user-1', name: 'Alice' });
+    it('lets users change their own displayName only', async () => {
+      usersService.findById.mockResolvedValue(user({ id: ME }));
+      usersService.update.mockResolvedValue({ id: ME });
 
-      const result = await controller.updateProfile(
-        'user-1',
-        { user: selfUser } as any,
-        { name: 'Alice' } as any,
-      );
-
-      expect(usersService.update).toHaveBeenCalledWith('user-1', {
-        name: 'Alice',
+      await controller.updateProfile(ME, buildRequest(ME), {
+        displayName: 'New',
       });
-      expect(result).toEqual({ id: 'user-1', full: true });
+
+      expect(usersService.update).toHaveBeenCalledWith(
+        ME,
+        { displayName: 'New' },
+        ME,
+      );
     });
 
-    it('throws ForbiddenException when self tries to update a forbidden field', async () => {
-      await expect(
-        controller.updateProfile(
-          'user-1',
-          { user: selfUser } as any,
-          { email: 'new@example.com' } as any,
-        ),
-      ).rejects.toThrow(ForbiddenException);
-      expect(usersService.update).not.toHaveBeenCalled();
+    it.each(['email', 'status'] as const)(
+      'forbids self-updating %s',
+      async (field) => {
+        await expect(
+          controller.updateProfile(ME, buildRequest(ME), {
+            [field]: field === 'email' ? 'a@b.c' : 'BLOCKED',
+          } as never),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+      },
+    );
+
+    it('requires users@update_any for another user and allows admin fields', async () => {
+      usersService.findById.mockResolvedValue(user());
+      usersService.update.mockResolvedValue(user());
+
+      await controller.updateProfile(OTHER, buildRequest(ME), {
+        status: 'BLOCKED',
+      });
+
+      expect(rbac.hasPermission).toHaveBeenCalledWith(ME, 'users@update_any');
+      expect(usersService.update).toHaveBeenCalledWith(
+        OTHER,
+        { status: 'BLOCKED' },
+        ME,
+      );
     });
 
-    it('throws ForbiddenException for admin path without users.update permission', async () => {
+    it('denies an admin without the permission', async () => {
       rbac.hasPermission.mockResolvedValue(false);
-
       await expect(
-        controller.updateProfile(
-          'user-2',
-          { user: selfUser } as any,
-          { name: 'Bob' } as any,
-        ),
-      ).rejects.toThrow(ForbiddenException);
+        controller.updateProfile(OTHER, buildRequest(ME), {}),
+      ).rejects.toBeInstanceOf(ForbiddenException);
     });
 
-    it('allows admin to update admin-allowed fields on another user', async () => {
-      rbac.hasPermission.mockResolvedValue(true);
-      usersService.findById.mockResolvedValue({ id: 'user-2' });
-      usersService.update.mockResolvedValue({
-        id: 'user-2',
-        status: 'BLOCKED',
-      });
+    it.each([UserStatus.DELETED, UserStatus.DELETING])(
+      'refuses to modify a %s account',
+      async (status) => {
+        usersService.findById.mockResolvedValue(user({ status }));
+        await expect(
+          controller.updateProfile(OTHER, buildRequest(ME), {
+            status: 'ACTIVE',
+          }),
+        ).rejects.toBeInstanceOf(ConflictException);
+        expect(usersService.update).not.toHaveBeenCalled();
+      },
+    );
 
-      const result = await controller.updateProfile(
-        'user-2',
-        { user: selfUser } as any,
-        { status: 'BLOCKED' } as any,
-      );
-
-      expect(usersService.update).toHaveBeenCalledWith('user-2', {
-        status: 'BLOCKED',
-      });
-      expect(result).toEqual({ id: 'user-1', full: false });
-    });
-
-    it('throws ForbiddenException when admin tries a field outside the admin allow-list', async () => {
-      rbac.hasPermission.mockResolvedValue(true);
-
-      await expect(
-        controller.updateProfile(
-          'user-2',
-          { user: selfUser } as any,
-          { unknownField: 'x' } as any,
-        ),
-      ).rejects.toThrow(ForbiddenException);
-    });
-
-    it('throws NotFoundException when the target does not exist', async () => {
+    it('404s for an unknown user', async () => {
       usersService.findById.mockResolvedValue(null);
-
       await expect(
-        controller.updateProfile(
-          'user-1',
-          { user: selfUser } as any,
-          { name: 'Alice' } as any,
-        ),
-      ).rejects.toThrow(NotFoundException);
+        controller.updateProfile(OTHER, buildRequest(ME), {}),
+      ).rejects.toBeInstanceOf(NotFoundException);
     });
   });
 
-  describe('initiateEmailChange', () => {
-    it('throws ForbiddenException when not self', async () => {
-      await expect(
-        controller.initiateEmailChange('user-2', { user: selfUser } as any, {
-          newEmail: 'new@example.com',
+  describe('photo', () => {
+    const upload = (bytes: Buffer | Error) =>
+      buildRequest(ME, () =>
+        Promise.resolve({
+          toBuffer:
+            bytes instanceof Error
+              ? () => Promise.reject(bytes)
+              : () => Promise.resolve(bytes),
         }),
-      ).rejects.toThrow(ForbiddenException);
+      );
+
+    it('stores an uploaded photo for self', async () => {
+      usersService.findById.mockResolvedValue(user({ id: ME }));
+
+      await controller.uploadPhoto(ME, upload(Buffer.from('img')));
+
+      expect(photos.replace).toHaveBeenCalledWith(
+        user({ id: ME }),
+        Buffer.from('img'),
+      );
     });
 
-    it('delegates to usersService for self', async () => {
-      usersService.initiateEmailChange.mockResolvedValue({
-        challengeId: 'chal-1',
-      });
+    it('requires users@photo_update_any for someone else', async () => {
+      rbac.hasPermission.mockResolvedValue(false);
+      await expect(
+        controller.uploadPhoto(OTHER, upload(Buffer.from('x'))),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(rbac.hasPermission).toHaveBeenCalledWith(
+        ME,
+        'users@photo_update_any',
+      );
+    });
 
+    it('400s when no file is sent', async () => {
+      usersService.findById.mockResolvedValue(user({ id: ME }));
+      await expect(
+        controller.uploadPhoto(
+          ME,
+          buildRequest(ME, () => Promise.resolve(undefined)),
+        ),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    });
+
+    it('maps a truncated oversized upload to 413 and rethrows other errors', async () => {
+      usersService.findById.mockResolvedValue(user({ id: ME }));
+
+      const tooLarge = Object.assign(new Error('limit'), {
+        code: 'FST_REQ_FILE_TOO_LARGE',
+      });
+      await expect(
+        controller.uploadPhoto(ME, upload(tooLarge)),
+      ).rejects.toBeInstanceOf(PayloadTooLargeException);
+      await expect(
+        controller.uploadPhoto(ME, upload(new Error('boom'))),
+      ).rejects.toThrow('boom');
+    });
+
+    it('removes the photo', async () => {
+      usersService.findById.mockResolvedValue(user({ id: ME }));
+      await controller.deletePhoto(ME, buildRequest(ME));
+      expect(photos.remove).toHaveBeenCalled();
+    });
+
+    it('streams the photo with safe headers', async () => {
+      usersService.findById.mockResolvedValue(user({ id: ME }));
+
+      const result = await controller.getPhoto(
+        ME,
+        buildRequest(ME),
+        res as never,
+      );
+
+      expect(result).toBe('photo-stream');
+      expect(res.header).toHaveBeenCalledWith('Content-Type', 'image/webp');
+      expect(res.header).toHaveBeenCalledWith(
+        'X-Content-Type-Options',
+        'nosniff',
+      );
+    });
+
+    it('404s for photos of unknown users', async () => {
+      usersService.findById.mockResolvedValue(null);
+      await expect(
+        controller.getPhoto(ME, buildRequest(ME), res as never),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    });
+  });
+
+  describe('email change', () => {
+    it('initiates for self only', async () => {
       const result = await controller.initiateEmailChange(
-        'user-1',
-        { user: selfUser } as any,
-        { newEmail: 'new@example.com' },
+        ME,
+        buildRequest(ME),
+        { newEmail: 'n@x.com' },
       );
+      expect(result).toEqual({ requiresConfirmation: true, challengeId: 'c1' });
 
-      expect(usersService.initiateEmailChange).toHaveBeenCalledWith(
-        'user-1',
-        'new@example.com',
-      );
-      expect(result).toEqual({
-        requiresConfirmation: true,
-        challengeId: 'chal-1',
+      await expect(
+        controller.initiateEmailChange(OTHER, buildRequest(ME), {
+          newEmail: 'n@x.com',
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('confirms via OTP and via link for self only', async () => {
+      await controller.confirmEmailChangeOtp(ME, buildRequest(ME), {
+        challengeId: 'c1',
+        code: '123456',
       });
+      await controller.confirmEmailChangeLink(ME, buildRequest(ME), {
+        challengeId: 'c1',
+        token: 't',
+      });
+      expect(usersService.confirmEmailChange).toHaveBeenCalledTimes(2);
+
+      await expect(
+        controller.confirmEmailChangeOtp(OTHER, buildRequest(ME), {
+          challengeId: 'c1',
+          code: '1',
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(
+        controller.confirmEmailChangeLink(OTHER, buildRequest(ME), {
+          challengeId: 'c1',
+          token: 't',
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
     });
   });
 
-  describe('confirmEmailChangeOtp / confirmEmailChangeLink', () => {
-    it('throws ForbiddenException when not self (otp)', async () => {
-      await expect(
-        controller.confirmEmailChangeOtp('user-2', { user: selfUser } as any, {
-          challengeId: 'chal-1',
-          code: '111111',
-        }),
-      ).rejects.toThrow(ForbiddenException);
+  describe('delete', () => {
+    it('starts a confirmation challenge when deleting self', async () => {
+      const result = await controller.remove(ME, buildRequest(ME), undefined);
+
+      expect(result).toEqual({ requiresConfirmation: true, challengeId: 'c2' });
+      expect(deletion.start).not.toHaveBeenCalled();
     });
 
-    it('confirms via otp for self', async () => {
-      usersService.confirmEmailChange.mockResolvedValue({ id: 'user-1' });
+    it('queues erasure for an admin and returns the job (202)', async () => {
+      const result = await controller.remove(OTHER, buildRequest(ME), 'key-1');
 
-      const result = await controller.confirmEmailChangeOtp(
-        'user-1',
-        { user: selfUser } as any,
-        { challengeId: 'chal-1', code: '111111' },
-      );
-
-      expect(usersService.confirmEmailChange).toHaveBeenCalledWith(
-        'user-1',
-        'chal-1',
-        '111111',
-      );
-      expect(result).toEqual({ id: 'user-1', full: true });
+      expect(rbac.hasPermission).toHaveBeenCalledWith(ME, 'users@delete_any');
+      expect(deletion.start).toHaveBeenCalledWith(OTHER, ME, 'key-1');
+      expect(result).toEqual({ jobId: 'job-9' });
     });
 
-    it('throws ForbiddenException when not self (link)', async () => {
-      await expect(
-        controller.confirmEmailChangeLink('user-2', { user: selfUser } as any, {
-          challengeId: 'chal-1',
-          token: 'tok-1',
-        }),
-      ).rejects.toThrow(ForbiddenException);
-    });
-
-    it('confirms via link for self', async () => {
-      usersService.confirmEmailChange.mockResolvedValue({ id: 'user-1' });
-
-      const result = await controller.confirmEmailChangeLink(
-        'user-1',
-        { user: selfUser } as any,
-        { challengeId: 'chal-1', token: 'tok-1' },
-      );
-
-      expect(usersService.confirmEmailChange).toHaveBeenCalledWith(
-        'user-1',
-        'chal-1',
-        'tok-1',
-      );
-      expect(result).toEqual({ id: 'user-1', full: true });
-    });
-  });
-
-  describe('remove', () => {
-    it('initiates a self-delete challenge for self and does not set 204', async () => {
-      usersService.initiateSelfDelete.mockResolvedValue({
-        challengeId: 'chal-3',
-      });
-
-      const result = await controller.remove(
-        'user-1',
-        { user: selfUser } as any,
-        res as any,
-      );
-
-      expect(usersService.initiateSelfDelete).toHaveBeenCalledWith(
-        'user-1',
-        'self@example.com',
-      );
-      expect(result).toEqual({
-        requiresConfirmation: true,
-        challengeId: 'chal-3',
-      });
-      expect(res.status).not.toHaveBeenCalled();
-    });
-
-    it('throws ForbiddenException for admin path without users.delete permission', async () => {
+    it('denies deleting others without users@delete_any', async () => {
       rbac.hasPermission.mockResolvedValue(false);
-
       await expect(
-        controller.remove('user-2', { user: selfUser } as any, res as any),
-      ).rejects.toThrow(ForbiddenException);
+        controller.remove(OTHER, buildRequest(ME), undefined),
+      ).rejects.toBeInstanceOf(ForbiddenException);
     });
 
-    it('throws NotFoundException when the admin target does not exist', async () => {
-      rbac.hasPermission.mockResolvedValue(true);
-      usersService.findById.mockResolvedValue(null);
-
+    it('rejects a malformed Idempotency-Key', async () => {
       await expect(
-        controller.remove('user-2', { user: selfUser } as any, res as any),
-      ).rejects.toThrow(NotFoundException);
+        controller.remove(OTHER, buildRequest(ME), 'bad key!'),
+      ).rejects.toBeInstanceOf(BadRequestException);
     });
 
-    it('deletes immediately and sets 204 for the admin path', async () => {
-      rbac.hasPermission.mockResolvedValue(true);
-      usersService.findById.mockResolvedValue(otherUser);
-      usersService.remove.mockResolvedValue(undefined);
-
-      await controller.remove('user-2', { user: selfUser } as any, res as any);
-
-      expect(usersService.remove).toHaveBeenCalledWith('user-2');
-      expect(res.status).toHaveBeenCalledWith(204);
-    });
-  });
-
-  describe('confirmDeleteOtp / confirmDeleteLink', () => {
-    it('throws ForbiddenException when not self (otp)', async () => {
-      await expect(
-        controller.confirmDeleteOtp(
-          'user-2',
-          { user: selfUser } as any,
-          { challengeId: 'chal-3', code: '333333' },
-          res as any,
-        ),
-      ).rejects.toThrow(ForbiddenException);
-    });
-
-    it('confirms deletion via otp and clears cookies', async () => {
-      usersService.confirmSelfDelete.mockResolvedValue(undefined);
-
+    it('confirms self-deletion via OTP and clears the session cookies', async () => {
       const result = await controller.confirmDeleteOtp(
-        'user-1',
-        { user: selfUser } as any,
-        { challengeId: 'chal-3', code: '333333' },
-        res as any,
+        ME,
+        buildRequest(ME),
+        { challengeId: 'c2', code: '123456' },
+        'key-2',
+        res as never,
       );
 
       expect(usersService.confirmSelfDelete).toHaveBeenCalledWith(
-        'user-1',
-        'chal-3',
-        '333333',
+        ME,
+        'c2',
+        '123456',
+        'key-2',
       );
+      expect(result).toEqual({ jobId: 'job-1' });
       expect(res.clearCookie).toHaveBeenCalledWith('access_token', {
         path: '/',
       });
       expect(res.clearCookie).toHaveBeenCalledWith('refresh_token', {
-        path: '/',
+        path: '/auth/refresh',
       });
-      expect(result).toEqual({ success: true });
     });
 
-    it('throws ForbiddenException when not self (link)', async () => {
+    it('confirms self-deletion via magic link', async () => {
+      await controller.confirmDeleteLink(
+        ME,
+        buildRequest(ME),
+        { challengeId: 'c2', token: 'tok' },
+        undefined,
+        res as never,
+      );
+      expect(usersService.confirmSelfDelete).toHaveBeenCalledWith(
+        ME,
+        'c2',
+        'tok',
+        undefined,
+      );
+    });
+
+    it('only the owner can confirm', async () => {
+      await expect(
+        controller.confirmDeleteOtp(
+          OTHER,
+          buildRequest(ME),
+          { challengeId: 'c', code: '1' },
+          undefined,
+          res as never,
+        ),
+      ).rejects.toBeInstanceOf(ForbiddenException);
       await expect(
         controller.confirmDeleteLink(
-          'user-2',
-          { user: selfUser } as any,
-          { challengeId: 'chal-3', token: 'tok-3' },
-          res as any,
+          OTHER,
+          buildRequest(ME),
+          { challengeId: 'c', token: 't' },
+          undefined,
+          res as never,
         ),
-      ).rejects.toThrow(ForbiddenException);
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+  });
+
+  describe('deletion status', () => {
+    it('requires users@deletion_status_any for someone else', async () => {
+      await controller.deletionStatus(OTHER, buildRequest(ME));
+      expect(rbac.hasPermission).toHaveBeenCalledWith(
+        ME,
+        'users@deletion_status_any',
+      );
+      expect(deletion.getStatus).toHaveBeenCalledWith(OTHER);
     });
 
-    it('confirms deletion via link and clears cookies', async () => {
-      usersService.confirmSelfDelete.mockResolvedValue(undefined);
-
-      const result = await controller.confirmDeleteLink(
-        'user-1',
-        { user: selfUser } as any,
-        { challengeId: 'chal-3', token: 'tok-3' },
-        res as any,
-      );
-
-      expect(usersService.confirmSelfDelete).toHaveBeenCalledWith(
-        'user-1',
-        'chal-3',
-        'tok-3',
-      );
-      expect(res.clearCookie).toHaveBeenCalledTimes(2);
-      expect(result).toEqual({ success: true });
+    it('can be polled by job id without authentication', async () => {
+      await controller.deletionStatusByJob(OTHER, 'job-1');
+      expect(deletion.getStatus).toHaveBeenCalledWith(OTHER, 'job-1');
     });
   });
 });

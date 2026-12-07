@@ -23,7 +23,7 @@ describe('buildOpenApiDocument', () => {
   });
 
   it('does not mark defaulted query params as required', () => {
-    const params = document.paths['/users'].get.parameters;
+    const params = document.paths['/admin/users'].get.parameters;
     const limitParam = params.find((param) => param.name === 'limit');
 
     expect(limitParam?.required).toBe(false);

@@ -1,8 +1,7 @@
 import { z } from 'zod';
 
 export const listHistoryQuerySchema = z.object({
-  userId: z.uuid().optional(),
-  cursor: z.string().optional(),
+  cursor: z.string().max(512).optional(),
   limit: z.coerce.number().int().min(1).max(100).default(20),
   type: z.enum(['file', 'image']).optional(),
   sourceFormat: z.string().optional(),

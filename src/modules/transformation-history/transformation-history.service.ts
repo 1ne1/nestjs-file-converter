@@ -1,9 +1,15 @@
 import { randomUUID } from 'node:crypto';
 
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 
 import { PrismaService } from '@/core/database/prisma.service';
 import { ConfigService } from '@/core/config/config.service';
+import { SignedCursorService } from '@/core/pagination/signed-cursor.service';
 import { StorageService } from '@/core/storage/storage.service';
 import {
   Prisma,
@@ -66,6 +72,7 @@ export class TransformationHistoryService {
     private readonly prisma: PrismaService,
     private readonly storage: StorageService,
     private readonly config: ConfigService,
+    private readonly cursors: SignedCursorService,
   ) {}
 
   async record(params: RecordTransformationParams): Promise<void> {
@@ -146,19 +153,39 @@ export class TransformationHistoryService {
         : {}),
     };
 
+    // Keyset on (createdAt desc, id desc): stable even when rows share a timestamp.
+    if (cursor) {
+      const position = this.cursors.decode<{ c: string; i: string }>(cursor);
+      const createdAt = new Date(position.c);
+      if (!position.i || Number.isNaN(createdAt.getTime())) {
+        throw new BadRequestException('Invalid cursor');
+      }
+      where.AND = [
+        {
+          OR: [
+            { createdAt: { lt: createdAt } },
+            { createdAt, id: { lt: position.i } },
+          ],
+        },
+      ];
+    }
+
     const rows = await this.prisma.transformationHistory.findMany({
       where,
-      orderBy: { createdAt: 'desc' },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: limit + 1,
-      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
     });
 
     const hasMore = rows.length > limit;
     const items = hasMore ? rows.slice(0, limit) : rows;
+    const last = items[items.length - 1];
 
     return {
       items: items.map((row) => this.toHistoryItem(row)),
-      nextCursor: hasMore ? items[items.length - 1].id : null,
+      nextCursor:
+        hasMore && last
+          ? this.cursors.encode({ c: last.createdAt.toISOString(), i: last.id })
+          : null,
     };
   }
 

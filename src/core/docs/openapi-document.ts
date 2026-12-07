@@ -255,10 +255,11 @@ export function buildOpenApiDocument() {
           responses: responses('200', 'Current user', { forbidden: true }),
         },
       },
-      '/users': {
+      '/admin/users': {
         get: {
           tags: ['users'],
-          summary: 'List users (admin)',
+          summary:
+            'List users (keyset pagination, signed cursor, stable snapshotAt)',
           security: AUTH,
           parameters: queryParams(listUsersQuerySchema),
           responses: responses('200', 'Paginated user list', {
@@ -292,17 +293,95 @@ export function buildOpenApiDocument() {
         delete: {
           tags: ['users'],
           summary:
-            'Delete a user (self starts a confirmation challenge, admin deletes directly)',
+            'Delete a user: admin queues erasure (202 + jobId), self starts a confirmation challenge. Supports the Idempotency-Key header',
+          security: AUTH,
+          parameters: [
+            pathParam('userId', 'Target user id'),
+            {
+              name: 'Idempotency-Key',
+              in: 'header',
+              required: false,
+              schema: { type: 'string', maxLength: 128 },
+            },
+          ],
+          responses: responses(
+            '202',
+            'Erasure queued (admin) or confirmation required (self)',
+            { forbidden: true, notFound: true, conflict: true },
+          ),
+        },
+      },
+      '/users/{userId}/photo': {
+        put: {
+          tags: ['users'],
+          summary:
+            'Upload an avatar (PNG/JPEG/WebP, normalised to a 1024x1024 WebP without metadata)',
           security: AUTH,
           parameters: [pathParam('userId', 'Target user id')],
-          responses: responses(
-            '204',
-            'Deleted (admin) or confirmation required (self)',
-            {
-              forbidden: true,
-              notFound: true,
+          requestBody: {
+            required: true,
+            content: {
+              'multipart/form-data': {
+                schema: {
+                  type: 'object',
+                  required: ['file'],
+                  properties: { file: { type: 'string', format: 'binary' } },
+                },
+              },
             },
-          ),
+          },
+          responses: responses('200', 'Updated profile', {
+            forbidden: true,
+            notFound: true,
+          }),
+        },
+        get: {
+          tags: ['users'],
+          summary: 'Fetch the avatar (proxied from private storage)',
+          security: AUTH,
+          parameters: [pathParam('userId', 'Target user id')],
+          responses: responses('200', 'image/webp', {
+            forbidden: true,
+            notFound: true,
+            validation: false,
+          }),
+        },
+        delete: {
+          tags: ['users'],
+          summary: 'Remove the avatar',
+          security: AUTH,
+          parameters: [pathParam('userId', 'Target user id')],
+          responses: responses('200', 'Updated profile', {
+            forbidden: true,
+            notFound: true,
+          }),
+        },
+      },
+      '/users/{userId}/deletion-status': {
+        get: {
+          tags: ['users'],
+          summary:
+            'Latest deletion job of a user (self or users@deletion_status_any)',
+          security: AUTH,
+          parameters: [pathParam('userId', 'Target user id')],
+          responses: responses('200', 'Deletion job', {
+            forbidden: true,
+            notFound: true,
+          }),
+        },
+      },
+      '/users/{userId}/deletion-status/{jobId}': {
+        get: {
+          tags: ['users'],
+          summary:
+            'Poll a deletion job by its unguessable id (the user can no longer authenticate)',
+          parameters: [
+            pathParam('userId', 'Target user id'),
+            pathParam('jobId', 'Job id from the 202 response'),
+          ],
+          responses: responses('200', 'Deletion job', {
+            notFound: true,
+          }),
         },
       },
       '/users/{userId}/email-change': {
@@ -345,7 +424,7 @@ export function buildOpenApiDocument() {
           security: AUTH,
           parameters: [pathParam('userId', 'Must match the current user')],
           requestBody: jsonBody(confirmChallengeOtpSchema, 'OTP confirmation'),
-          responses: responses('200', 'Account deleted', { forbidden: true }),
+          responses: responses('202', 'Deletion queued', { forbidden: true }),
         },
         get: {
           tags: ['users'],
@@ -355,7 +434,7 @@ export function buildOpenApiDocument() {
             pathParam('userId', 'Must match the current user'),
             ...queryParams(confirmChallengeLinkSchema),
           ],
-          responses: responses('200', 'Account deleted', { forbidden: true }),
+          responses: responses('202', 'Deletion queued', { forbidden: true }),
         },
       },
       '/admin/rbac/roles': {
@@ -575,7 +654,7 @@ export function buildOpenApiDocument() {
         get: {
           tags: ['history'],
           summary:
-            "List the caller's (or, with permission, another user's) transformation history",
+            "List the caller's transformation history (keyset, signed cursor)",
           security: AUTH,
           parameters: queryParams(listHistoryQuerySchema),
           responses: responses('200', 'Paginated history', {
@@ -589,6 +668,37 @@ export function buildOpenApiDocument() {
           summary: 'Download a saved transformation result',
           security: AUTH,
           parameters: [pathParam('itemId', 'Transformation history record id')],
+          responses: responses('200', 'File stream', {
+            forbidden: true,
+            notFound: true,
+            validation: false,
+          }),
+        },
+      },
+      '/admin/users/{userId}/transformations/history': {
+        get: {
+          tags: ['history'],
+          summary: "List a user's transformation history (admin)",
+          security: AUTH,
+          parameters: [
+            pathParam('userId', 'Target user id'),
+            ...queryParams(listHistoryQuerySchema),
+          ],
+          responses: responses('200', 'Paginated history', {
+            forbidden: true,
+            notFound: true,
+          }),
+        },
+      },
+      '/admin/users/{userId}/transformations/history/{itemId}/download': {
+        get: {
+          tags: ['history'],
+          summary: "Download a user's saved transformation result (admin)",
+          security: AUTH,
+          parameters: [
+            pathParam('userId', 'Target user id'),
+            pathParam('itemId', 'Transformation history record id'),
+          ],
           responses: responses('200', 'File stream', {
             forbidden: true,
             notFound: true,

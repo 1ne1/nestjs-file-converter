@@ -11,19 +11,67 @@ model User {
   id                     String                  @id @default(uuid())
   email                  String                  @unique
   passwordHash           String
-  name                   String?
-  photo                  String?
+  displayName            String?
+  // Private object-storage key of the avatar; clients get a proxied photoUrl.
+  photoKey               String?
   status                 UserStatus              @default(ACTIVE)
   createdAt              DateTime                @default(now())
   updatedAt              DateTime                @updatedAt
   roles                  UserRole[]
   transformationHistory  TransformationHistory[]
+  deletionJobs           UserDeletionJob[]
+  challenges             EmailChallenge[]
+
+  @@index([createdAt, id])
+  @@index([status])
+  @@index([email(ops: raw("gin_trgm_ops"))], type: Gin, map: "User_email_trgm_idx")
+  @@index([displayName(ops: raw("gin_trgm_ops"))], type: Gin, map: "User_displayName_trgm_idx")
 }
 
 enum UserStatus {
   ACTIVE
   BLOCKED
+  DELETING
   DELETED
+}
+
+enum JobStatus {
+  PENDING
+  RUNNING
+  DONE
+  FAILED
+}
+
+// Asynchronous GDPR erasure of one user; steps are idempotent erasers.
+model UserDeletionJob {
+  id             String    @id @default(uuid())
+  userId         String
+  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  idempotencyKey String?
+  status         JobStatus @default(PENDING)
+  attempts       Int       @default(0)
+  lockedUntil    DateTime?
+  nextAttemptAt  DateTime  @default(now())
+  lastError      String?
+  createdAt      DateTime  @default(now())
+  completedAt    DateTime?
+
+  @@unique([userId, idempotencyKey])
+  @@index([status, nextAttemptAt])
+}
+
+// Objects that must be removed from storage (replaced avatars, ...).
+model StorageCleanupJob {
+  id            String    @id @default(uuid())
+  storageKey    String
+  status        JobStatus @default(PENDING)
+  attempts      Int       @default(0)
+  lockedUntil   DateTime?
+  nextAttemptAt DateTime  @default(now())
+  lastError     String?
+  createdAt     DateTime  @default(now())
+
+  @@index([status, nextAttemptAt])
 }
 
 model Role {
@@ -123,10 +171,13 @@ model EmailChallenge {
   expiresAt   DateTime
   consumedAt  DateTime?
   userId      String?
+  user        User?            @relation(fields: [userId], references: [id], onDelete: Cascade)
   metadata    Json?
   createdAt   DateTime         @default(now())
 
   @@index([email, purpose])
+  @@index([userId])
+  @@index([expiresAt])
 }
 
 enum TransformationType {
@@ -155,6 +206,7 @@ model TransformationHistory {
   expiresAt    DateTime
   createdAt    DateTime             @default(now())
 
-  @@index([userId, createdAt])
+  @@index([userId, createdAt, id])
+  @@index([userId, type, status])
   @@index([expiresAt])
 }

@@ -9,6 +9,7 @@ import { ConfigModule } from '@/core/config/config.module';
 import { DatabaseModule } from '@/core/database/database.module';
 import { HealthModule } from '@/core/health/health.module';
 import { MailModule } from '@/core/mail/mail.module';
+import { PaginationModule } from '@/core/pagination/pagination.module';
 import { StorageModule } from '@/core/storage/storage.module';
 import { ThrottlerModule } from '@/core/throttler/throttler.module';
 import { AuthModule } from '@/modules/auth/auth.module';
@@ -26,6 +27,7 @@ import { UsersModule } from '@/modules/users/users.module';
     StorageModule,
     MailModule,
     ChallengeModule,
+    PaginationModule,
     ThrottlerModule,
     ScheduleModule.forRoot(),
     RbacModule,

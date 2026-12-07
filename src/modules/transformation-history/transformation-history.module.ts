@@ -1,15 +1,23 @@
 import { Global, Module } from '@nestjs/common';
 
+import { HistoryUserEraser } from './history-user-eraser';
 import { TransformationHistoryCleanupService } from './transformation-history-cleanup.service';
-import { TransformationHistoryController } from './transformation-history.controller';
+import {
+  TransformationHistoryAdminController,
+  TransformationHistoryController,
+} from './transformation-history.controller';
 import { TransformationHistoryService } from './transformation-history.service';
 
 @Global()
 @Module({
-  controllers: [TransformationHistoryController],
+  controllers: [
+    TransformationHistoryController,
+    TransformationHistoryAdminController,
+  ],
   providers: [
     TransformationHistoryService,
     TransformationHistoryCleanupService,
+    HistoryUserEraser,
   ],
   exports: [TransformationHistoryService],
 })
