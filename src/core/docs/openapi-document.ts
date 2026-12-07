@@ -20,6 +20,7 @@ import {
   createPermissionSchema,
   updatePermissionSchema,
 } from '@/modules/rbac/dto/permission.dto';
+import { setUserRolesSchema } from '@/modules/rbac/dto/user-roles.dto';
 import {
   createRoleSchema,
   updateRoleSchema,
@@ -33,7 +34,10 @@ import { updateUserSchema } from '@/modules/users/dto/update-user.dto';
 type JsonSchema = Record<string, unknown>;
 
 function toJsonSchema(schema: z.ZodType): JsonSchema {
-  const json = z.toJSONSchema(schema) as JsonSchema & {
+  const json = z.toJSONSchema(schema, {
+    io: 'input',
+    unrepresentable: 'any',
+  }) as JsonSchema & {
     properties?: Record<string, JsonSchema>;
     required?: string[];
   };
@@ -482,6 +486,46 @@ export function buildOpenApiDocument() {
           responses: responses('204', 'Grant deleted', {
             forbidden: true,
             notFound: true,
+          }),
+        },
+      },
+      '/admin/rbac/users/{userId}/roles': {
+        get: {
+          tags: ['rbac'],
+          summary: "List a user's roles",
+          security: AUTH,
+          parameters: [pathParam('userId', 'User id')],
+          responses: responses('200', 'Roles', {
+            forbidden: true,
+            notFound: true,
+          }),
+        },
+        put: {
+          tags: ['rbac'],
+          summary: "Replace a user's roles",
+          security: AUTH,
+          parameters: [pathParam('userId', 'User id')],
+          requestBody: jsonBody(setUserRolesSchema, 'The complete role set'),
+          responses: responses('200', 'Roles assigned', {
+            forbidden: true,
+            notFound: true,
+            conflict: true,
+          }),
+        },
+      },
+      '/admin/rbac/users/{userId}/roles/{roleId}': {
+        delete: {
+          tags: ['rbac'],
+          summary: 'Remove one role from a user',
+          security: AUTH,
+          parameters: [
+            pathParam('userId', 'User id'),
+            pathParam('roleId', 'Role id'),
+          ],
+          responses: responses('204', 'Role removed', {
+            forbidden: true,
+            notFound: true,
+            conflict: true,
           }),
         },
       },

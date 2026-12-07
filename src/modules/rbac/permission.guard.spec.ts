@@ -5,6 +5,7 @@ import { PermissionGuard } from './permission.guard';
 function makeContext(user: { id: string } | undefined) {
   return {
     getHandler: () => ({}),
+    getClass: () => ({}),
     switchToHttp: () => ({
       getRequest: () => ({ user }),
     }),
@@ -17,13 +18,13 @@ describe('PermissionGuard', () => {
   let guard: PermissionGuard;
 
   beforeEach(() => {
-    reflector = { get: jest.fn() };
+    reflector = { getAllAndOverride: jest.fn() };
     rbac = { hasPermission: jest.fn() };
     guard = new PermissionGuard(reflector, rbac);
   });
 
   it('allows the request through when no permission metadata is set', async () => {
-    reflector.get.mockReturnValue(undefined);
+    reflector.getAllAndOverride.mockReturnValue(undefined);
     const context = makeContext(undefined);
 
     expect(await guard.canActivate(context)).toBe(true);
@@ -31,7 +32,7 @@ describe('PermissionGuard', () => {
   });
 
   it('throws ForbiddenException when metadata is set but there is no authenticated user', async () => {
-    reflector.get.mockReturnValue('users.read');
+    reflector.getAllAndOverride.mockReturnValue('users@read_any');
     const context = makeContext(undefined);
 
     await expect(guard.canActivate(context)).rejects.toThrow(
@@ -41,16 +42,16 @@ describe('PermissionGuard', () => {
   });
 
   it('allows the request through when the permission is granted', async () => {
-    reflector.get.mockReturnValue('users.read');
+    reflector.getAllAndOverride.mockReturnValue('users@read_any');
     rbac.hasPermission.mockResolvedValue(true);
     const context = makeContext({ id: 'user-1' });
 
     expect(await guard.canActivate(context)).toBe(true);
-    expect(rbac.hasPermission).toHaveBeenCalledWith('user-1', 'users.read');
+    expect(rbac.hasPermission).toHaveBeenCalledWith('user-1', 'users@read_any');
   });
 
   it('throws ForbiddenException when the permission is not granted', async () => {
-    reflector.get.mockReturnValue('users.read');
+    reflector.getAllAndOverride.mockReturnValue('users@read_any');
     rbac.hasPermission.mockResolvedValue(false);
     const context = makeContext({ id: 'user-1' });
 

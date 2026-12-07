@@ -19,9 +19,9 @@ export class PermissionGuard implements CanActivate {
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
-    const permission = this.reflector.get<string>(
+    const permission = this.reflector.getAllAndOverride<string | undefined>(
       PERMISSION_KEY,
-      context.getHandler(),
+      [context.getHandler(), context.getClass()],
     );
 
     if (!permission) {
@@ -33,8 +33,7 @@ export class PermissionGuard implements CanActivate {
       throw new ForbiddenException();
     }
 
-    const granted = await this.rbac.hasPermission(request.user.id, permission);
-    if (!granted) {
+    if (!(await this.rbac.hasPermission(request.user.id, permission))) {
       throw new ForbiddenException();
     }
 

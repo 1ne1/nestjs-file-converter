@@ -11,6 +11,8 @@ import * as argon2 from 'argon2';
 import { ChallengeService } from '@/core/challenge/challenge.service';
 import { PrismaService } from '@/core/database/prisma.service';
 import { MailService } from '@/core/mail/mail.service';
+import { AdminInvariantService } from '@/modules/rbac/admin-invariant.service';
+import { DEFAULT_USER_ROLE } from '@/modules/rbac/permission-catalog';
 import {
   ChallengeMethod,
   ChallengePurpose,
@@ -74,6 +76,7 @@ export class UsersService {
     private readonly prisma: PrismaService,
     private readonly challenges: ChallengeService,
     private readonly mail: MailService,
+    private readonly adminInvariant: AdminInvariantService,
   ) {}
 
   findByEmail(email: string) {
@@ -84,13 +87,31 @@ export class UsersService {
     return this.prisma.user.findUnique({ where: { id } });
   }
 
+  /** Creates the user and attaches the default role (if the RBAC seed ran). */
   create(email: string, passwordHash: string) {
-    return this.prisma.user.create({ data: { email, passwordHash } });
+    return this.prisma.$transaction(async (tx) => {
+      const user = await tx.user.create({ data: { email, passwordHash } });
+      const role = await tx.role.findUnique({
+        where: { name: DEFAULT_USER_ROLE },
+      });
+      if (role) {
+        await tx.userRole.create({
+          data: { userId: user.id, roleId: role.id },
+        });
+      }
+      return user;
+    });
   }
 
   async update(id: string, data: UpdateUserFields): Promise<User> {
     try {
-      const user = await this.prisma.user.update({ where: { id }, data });
+      // Blocking can remove the last active administrator.
+      const user =
+        data.status !== undefined && data.status !== UserStatus.ACTIVE
+          ? await this.adminInvariant.guarded((tx) =>
+              tx.user.update({ where: { id }, data }),
+            )
+          : await this.prisma.user.update({ where: { id }, data });
       this.logger.log(
         `Updated fields [${Object.keys(data).join(', ')}] on user ${id}`,
       );
@@ -188,8 +209,8 @@ export class UsersService {
   async remove(id: string): Promise<void> {
     const passwordHash = await argon2.hash(randomUUID());
 
-    await this.prisma.$transaction([
-      this.prisma.user.update({
+    await this.adminInvariant.guarded(async (tx) => {
+      await tx.user.update({
         where: { id },
         data: {
           email: `deleted-${id}@deleted.local`,
@@ -197,9 +218,9 @@ export class UsersService {
           passwordHash,
           status: UserStatus.DELETED,
         },
-      }),
-      this.prisma.userRole.deleteMany({ where: { userId: id } }),
-    ]);
+      });
+      await tx.userRole.deleteMany({ where: { userId: id } });
+    });
     this.logger.log(`Deleted (anonymized) user ${id}`);
   }
 

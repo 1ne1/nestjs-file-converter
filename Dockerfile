@@ -21,10 +21,11 @@ RUN DATABASE_URL=postgresql://placeholder:placeholder@localhost:5432/placeholder
 COPY src ./src
 RUN npm run build
 
-# ---- migrate: one-shot job image (needs the prisma CLI) ----
+# ---- migrate: one-shot job image (needs the prisma CLI and the compiled seed) ----
 FROM build AS migrate
 ENV NODE_ENV=production
-CMD ["npx", "prisma", "migrate", "deploy"]
+# Apply migrations, then the idempotent RBAC seed (catalog, roles, bootstrap admin)
+CMD ["sh", "-c", "npx prisma migrate deploy && node dist/src/seed"]
 
 # ---- prod-deps: production dependencies only ----
 FROM base AS prod-deps

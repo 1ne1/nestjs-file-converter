@@ -85,7 +85,7 @@ describe('TransformationHistoryController', () => {
 
       expect(rbac.hasPermission).toHaveBeenCalledWith(
         'user-1',
-        'transformations.history.admin',
+        'transformations@history_any',
       );
       expect(history.list).toHaveBeenCalledWith(
         expect.objectContaining({ userId: 'user-2' }),
@@ -212,7 +212,7 @@ describe('TransformationHistoryController', () => {
 
       expect(rbac.hasPermission).toHaveBeenCalledWith(
         'admin-1',
-        'transformations.history.admin',
+        'transformations@download_any',
       );
       expect(result).toBe('stream-2');
     });

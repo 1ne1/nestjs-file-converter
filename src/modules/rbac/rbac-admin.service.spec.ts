@@ -1,402 +1,402 @@
-import { ConflictException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from '@nestjs/common';
 
 import { Prisma } from '@/generated/prisma/client';
 
 import { RbacAdminService } from './rbac-admin.service';
 
-function makeP2002Error() {
-  return new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+function uniqueViolation() {
+  return new Prisma.PrismaClientKnownRequestError('dup', {
     code: 'P2002',
-    clientVersion: '7.10.0',
+    clientVersion: 'x',
   });
 }
 
 describe('RbacAdminService', () => {
-  let prisma: any;
-  let rbac: any;
+  let db: any;
+  let rbac: { sync: jest.Mock };
+  let invariant: { guarded: jest.Mock };
   let service: RbacAdminService;
 
+  const perm = (actions: string[]) => ({
+    id: 'p1',
+    name: 'users',
+    actions: actions.map((action) => ({ action })),
+  });
+
   beforeEach(() => {
-    prisma = {
+    db = {
       role: {
         findMany: jest.fn(),
+        findUnique: jest.fn(),
         create: jest.fn(),
         update: jest.fn(),
         delete: jest.fn(),
-        findUnique: jest.fn(),
       },
       permission: {
         findMany: jest.fn(),
+        findUnique: jest.fn(),
         create: jest.fn(),
         update: jest.fn(),
         delete: jest.fn(),
-        findUnique: jest.fn(),
+      },
+      permissionAction: {
+        deleteMany: jest.fn(),
+        createMany: jest.fn(),
       },
       rolePermission: {
         findMany: jest.fn(),
+        findUnique: jest.fn(),
+        findUniqueOrThrow: jest.fn(),
         create: jest.fn(),
         update: jest.fn(),
         delete: jest.fn(),
-        findUnique: jest.fn(),
         count: jest.fn(),
       },
-      userRole: { count: jest.fn() },
+      grantAction: { deleteMany: jest.fn(), createMany: jest.fn() },
+      userRole: {
+        findMany: jest.fn(),
+        count: jest.fn(),
+        deleteMany: jest.fn(),
+        createMany: jest.fn(),
+      },
+      user: { findUnique: jest.fn() },
+      rbacPolicyState: { upsert: jest.fn() },
+      $transaction: jest.fn((fn: (tx: unknown) => unknown) => fn(db)),
     };
-    rbac = { reload: jest.fn().mockResolvedValue(undefined) };
-    service = new RbacAdminService(prisma, rbac);
+    rbac = { sync: jest.fn().mockResolvedValue(undefined) };
+    invariant = {
+      guarded: jest.fn((fn: (tx: unknown) => unknown) => fn(db)),
+    };
+    service = new RbacAdminService(db, rbac as never, invariant as never);
   });
 
-  describe('listRoles', () => {
-    it('lists roles with their permissions, ordered by name', async () => {
-      prisma.role.findMany.mockResolvedValue([{ id: 'r1' }]);
+  const expectPolicyBumped = () => {
+    expect(db.rbacPolicyState.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({ update: { version: { increment: 1 } } }),
+    );
+    expect(rbac.sync).toHaveBeenCalled();
+  };
 
-      const result = await service.listRoles();
+  describe('roles', () => {
+    it('lists roles with flattened grant actions', async () => {
+      db.role.findMany.mockResolvedValue([
+        {
+          id: 'r',
+          permissions: [
+            { id: 'g', actions: [{ action: 'b' }, { action: 'a' }] },
+          ],
+        },
+      ]);
 
-      expect(result).toEqual([{ id: 'r1' }]);
-      expect(prisma.role.findMany).toHaveBeenCalledWith({
-        include: { permissions: true },
-        orderBy: { name: 'asc' },
-      });
-    });
-  });
+      const [role] = await service.listRoles();
 
-  describe('listPermissions', () => {
-    it('lists permissions ordered by name', async () => {
-      prisma.permission.findMany.mockResolvedValue([{ id: 'p1' }]);
-
-      const result = await service.listPermissions();
-
-      expect(result).toEqual([{ id: 'p1' }]);
-      expect(prisma.permission.findMany).toHaveBeenCalledWith({
-        orderBy: { name: 'asc' },
-      });
-    });
-  });
-
-  describe('listGrants', () => {
-    it('lists grants including role and permission', async () => {
-      prisma.rolePermission.findMany.mockResolvedValue([{ id: 'g1' }]);
-
-      const result = await service.listGrants();
-
-      expect(result).toEqual([{ id: 'g1' }]);
-      expect(prisma.rolePermission.findMany).toHaveBeenCalledWith({
-        include: { role: true, permission: true },
-        orderBy: { createdAt: 'asc' },
-      });
-    });
-  });
-
-  describe('createRole', () => {
-    it('creates a role and reloads the rbac cache', async () => {
-      prisma.role.create.mockResolvedValue({ id: 'r1', name: 'editor' });
-
-      const result = await service.createRole('actor-1', { name: 'editor' });
-
-      expect(result).toEqual({ id: 'r1', name: 'editor' });
-      expect(rbac.reload).toHaveBeenCalledTimes(1);
+      expect(role.permissions[0].actions).toEqual(['a', 'b']);
     });
 
-    it('maps a duplicate name to ConflictException without reloading', async () => {
-      prisma.role.create.mockRejectedValue(makeP2002Error());
+    it('creates a role and bumps the policy version', async () => {
+      db.role.create.mockResolvedValue({ id: 'r1' });
+      await service.createRole('actor', { name: 'x' });
+      expectPolicyBumped();
+    });
 
-      await expect(
-        service.createRole('actor-1', { name: 'editor' }),
-      ).rejects.toThrow(ConflictException);
-      expect(rbac.reload).not.toHaveBeenCalled();
+    it('maps duplicate names to 409', async () => {
+      db.role.create.mockRejectedValue(uniqueViolation());
+      await expect(service.createRole('a', { name: 'x' })).rejects.toThrow(
+        ConflictException,
+      );
+      expect(rbac.sync).not.toHaveBeenCalled();
     });
 
     it('rethrows unrelated errors', async () => {
-      prisma.role.create.mockRejectedValue(new Error('boom'));
+      db.role.create.mockRejectedValue(new Error('boom'));
+      await expect(service.createRole('a', { name: 'x' })).rejects.toThrow(
+        'boom',
+      );
+    });
 
-      await expect(
-        service.createRole('actor-1', { name: 'editor' }),
-      ).rejects.toThrow('boom');
+    it('updates an existing role, 404 when missing', async () => {
+      db.role.findUnique.mockResolvedValueOnce(null);
+      await expect(service.updateRole('a', 'r', {})).rejects.toThrow(
+        NotFoundException,
+      );
+
+      db.role.findUnique.mockResolvedValueOnce({ id: 'r' });
+      db.role.update.mockResolvedValue({ id: 'r' });
+      await service.updateRole('a', 'r', { name: 'n' });
+      expectPolicyBumped();
+    });
+
+    it('refuses to delete a role that still has grants or assignments', async () => {
+      db.role.findUnique.mockResolvedValue({ id: 'r' });
+      db.rolePermission.count.mockResolvedValue(1);
+      db.userRole.count.mockResolvedValue(0);
+
+      await expect(service.deleteRole('a', 'r')).rejects.toThrow(
+        ConflictException,
+      );
+      expect(db.role.delete).not.toHaveBeenCalled();
+    });
+
+    it('deletes an unused role', async () => {
+      db.role.findUnique.mockResolvedValue({ id: 'r' });
+      db.rolePermission.count.mockResolvedValue(0);
+      db.userRole.count.mockResolvedValue(0);
+
+      await service.deleteRole('a', 'r');
+
+      expect(db.role.delete).toHaveBeenCalledWith({ where: { id: 'r' } });
+      expectPolicyBumped();
     });
   });
 
-  describe('updateRole', () => {
-    it('updates an existing role and reloads', async () => {
-      prisma.role.findUnique.mockResolvedValue({ id: 'r1' });
-      prisma.role.update.mockResolvedValue({ id: 'r1', name: 'new-name' });
+  describe('permissions', () => {
+    it('creates a permission with its actions', async () => {
+      db.permission.create.mockResolvedValue(perm(['list']));
 
-      const result = await service.updateRole('actor-1', 'r1', {
-        name: 'new-name',
+      const result = await service.createPermission('a', {
+        name: 'users',
+        actions: ['list'],
       });
 
-      expect(result).toEqual({ id: 'r1', name: 'new-name' });
-      expect(rbac.reload).toHaveBeenCalledTimes(1);
+      expect(db.permission.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            actions: { create: [{ action: 'list' }] },
+          }),
+        }),
+      );
+      expect(result.actions).toEqual(['list']);
+      expectPolicyBumped();
     });
 
-    it('throws NotFoundException when the role does not exist', async () => {
-      prisma.role.findUnique.mockResolvedValue(null);
-
-      await expect(
-        service.updateRole('actor-1', 'missing', { name: 'x' }),
-      ).rejects.toThrow(NotFoundException);
-      expect(prisma.role.update).not.toHaveBeenCalled();
+    it('lists permissions with flattened actions', async () => {
+      db.permission.findMany.mockResolvedValue([perm(['z', 'a'])]);
+      const [p] = await service.listPermissions();
+      expect(p.actions).toEqual(['a', 'z']);
     });
 
-    it('maps a duplicate name conflict on update', async () => {
-      prisma.role.findUnique.mockResolvedValue({ id: 'r1' });
-      prisma.role.update.mockRejectedValue(makeP2002Error());
+    it('syncs actions on update inside the admin guard', async () => {
+      db.permission.findUnique.mockResolvedValue(perm(['list', 'old']));
+      db.permission.update.mockResolvedValue(perm(['list', 'new']));
 
-      await expect(
-        service.updateRole('actor-1', 'r1', { name: 'dup' }),
-      ).rejects.toThrow(ConflictException);
-    });
-  });
+      await service.updatePermission('a', 'p1', { actions: ['list', 'new'] });
 
-  describe('deleteRole', () => {
-    it('deletes a role with no grants or assignments and reloads', async () => {
-      prisma.role.findUnique.mockResolvedValue({ id: 'r1' });
-      prisma.rolePermission.count.mockResolvedValue(0);
-      prisma.userRole.count.mockResolvedValue(0);
-
-      await service.deleteRole('actor-1', 'r1');
-
-      expect(prisma.role.delete).toHaveBeenCalledWith({ where: { id: 'r1' } });
-      expect(rbac.reload).toHaveBeenCalledTimes(1);
+      expect(invariant.guarded).toHaveBeenCalled();
+      expect(db.permissionAction.deleteMany).toHaveBeenCalledWith({
+        where: { permissionId: 'p1', action: { in: ['old'] } },
+      });
+      expect(db.permissionAction.createMany).toHaveBeenCalledWith({
+        data: [{ permissionId: 'p1', action: 'new' }],
+      });
     });
 
-    it('throws NotFoundException for a missing role', async () => {
-      prisma.role.findUnique.mockResolvedValue(null);
-
-      await expect(service.deleteRole('actor-1', 'missing')).rejects.toThrow(
+    it('404s when updating or deleting a missing permission', async () => {
+      db.permission.findUnique.mockResolvedValue(null);
+      await expect(service.updatePermission('a', 'p', {})).rejects.toThrow(
+        NotFoundException,
+      );
+      await expect(service.deletePermission('a', 'p')).rejects.toThrow(
         NotFoundException,
       );
     });
 
-    it('throws ConflictException when the role still has grants', async () => {
-      prisma.role.findUnique.mockResolvedValue({ id: 'r1' });
-      prisma.rolePermission.count.mockResolvedValue(2);
-      prisma.userRole.count.mockResolvedValue(0);
-
-      await expect(service.deleteRole('actor-1', 'r1')).rejects.toThrow(
+    it('refuses to delete a permission with grants', async () => {
+      db.permission.findUnique.mockResolvedValue(perm([]));
+      db.rolePermission.count.mockResolvedValue(2);
+      await expect(service.deletePermission('a', 'p1')).rejects.toThrow(
         ConflictException,
       );
-      expect(prisma.role.delete).not.toHaveBeenCalled();
     });
 
-    it('throws ConflictException when the role still has user assignments', async () => {
-      prisma.role.findUnique.mockResolvedValue({ id: 'r1' });
-      prisma.rolePermission.count.mockResolvedValue(0);
-      prisma.userRole.count.mockResolvedValue(1);
-
-      await expect(service.deleteRole('actor-1', 'r1')).rejects.toThrow(
-        ConflictException,
-      );
-      expect(prisma.role.delete).not.toHaveBeenCalled();
+    it('deletes an ungranted permission', async () => {
+      db.permission.findUnique.mockResolvedValue(perm([]));
+      db.rolePermission.count.mockResolvedValue(0);
+      await service.deletePermission('a', 'p1');
+      expect(db.permission.delete).toHaveBeenCalled();
+      expectPolicyBumped();
     });
   });
 
-  describe('createPermission', () => {
-    it('creates a permission and reloads', async () => {
-      prisma.permission.create.mockResolvedValue({
-        id: 'p1',
-        name: 'articles',
-        actions: ['create'],
-      });
-
-      const result = await service.createPermission('actor-1', {
-        name: 'articles',
-        actions: ['create'],
-      });
-
-      expect(result.id).toBe('p1');
-      expect(rbac.reload).toHaveBeenCalledTimes(1);
+  describe('grants', () => {
+    it('lists grants with flattened actions', async () => {
+      db.rolePermission.findMany.mockResolvedValue([
+        { id: 'g', actions: [{ action: 'x' }] },
+      ]);
+      expect((await service.listGrants())[0].actions).toEqual(['x']);
     });
 
-    it('maps a duplicate permission name to ConflictException', async () => {
-      prisma.permission.create.mockRejectedValue(makeP2002Error());
-
-      await expect(
-        service.createPermission('actor-1', { name: 'dup', actions: [] }),
-      ).rejects.toThrow(ConflictException);
-    });
-  });
-
-  describe('updatePermission', () => {
-    it('updates an existing permission and reloads', async () => {
-      prisma.permission.findUnique.mockResolvedValue({ id: 'p1' });
-      prisma.permission.update.mockResolvedValue({
-        id: 'p1',
-        name: 'updated',
-      });
-
-      const result = await service.updatePermission('actor-1', 'p1', {
-        name: 'updated',
-      });
-
-      expect(result.name).toBe('updated');
-      expect(rbac.reload).toHaveBeenCalledTimes(1);
-    });
-
-    it('throws NotFoundException for a missing permission', async () => {
-      prisma.permission.findUnique.mockResolvedValue(null);
-
-      await expect(
-        service.updatePermission('actor-1', 'missing', {}),
-      ).rejects.toThrow(NotFoundException);
-      expect(prisma.permission.update).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('deletePermission', () => {
-    it('deletes a permission with no grants and reloads', async () => {
-      prisma.permission.findUnique.mockResolvedValue({ id: 'p1' });
-      prisma.rolePermission.count.mockResolvedValue(0);
-
-      await service.deletePermission('actor-1', 'p1');
-
-      expect(prisma.permission.delete).toHaveBeenCalledWith({
-        where: { id: 'p1' },
-      });
-      expect(rbac.reload).toHaveBeenCalledTimes(1);
-    });
-
-    it('throws NotFoundException for a missing permission', async () => {
-      prisma.permission.findUnique.mockResolvedValue(null);
-
-      await expect(
-        service.deletePermission('actor-1', 'missing'),
-      ).rejects.toThrow(NotFoundException);
-    });
-
-    it('throws ConflictException when grants still reference it', async () => {
-      prisma.permission.findUnique.mockResolvedValue({ id: 'p1' });
-      prisma.rolePermission.count.mockResolvedValue(3);
-
-      await expect(service.deletePermission('actor-1', 'p1')).rejects.toThrow(
-        ConflictException,
-      );
-      expect(prisma.permission.delete).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('createGrant', () => {
-    it('creates a grant once role and permission exist, then reloads', async () => {
-      prisma.role.findUnique.mockResolvedValue({ id: 'r1' });
-      prisma.permission.findUnique.mockResolvedValue({ id: 'p1' });
-      prisma.rolePermission.create.mockResolvedValue({
+    it('creates a grant whose actions belong to the permission', async () => {
+      db.role.findUnique.mockResolvedValue({ id: 'r' });
+      db.permission.findUnique.mockResolvedValue(perm(['list', 'read']));
+      db.rolePermission.create.mockResolvedValue({ id: 'g1' });
+      db.rolePermission.findUniqueOrThrow.mockResolvedValue({
         id: 'g1',
-        roleId: 'r1',
-        permissionId: 'p1',
-        actions: [],
+        actions: [{ action: 'list' }],
       });
 
-      const result = await service.createGrant('actor-1', {
-        roleId: 'r1',
+      const grant = await service.createGrant('a', {
+        roleId: 'r',
         permissionId: 'p1',
-        actions: [],
+        actions: ['list'],
       });
 
-      expect(result.id).toBe('g1');
-      expect(rbac.reload).toHaveBeenCalledTimes(1);
+      expect(db.grantAction.createMany).toHaveBeenCalledWith({
+        data: [{ grantId: 'g1', permissionId: 'p1', action: 'list' }],
+      });
+      expect(grant.actions).toEqual(['list']);
+      expect(invariant.guarded).toHaveBeenCalled();
+      expectPolicyBumped();
     });
 
-    it('throws NotFoundException when the role does not exist', async () => {
-      prisma.role.findUnique.mockResolvedValue(null);
+    it('rejects actions the permission does not define', async () => {
+      db.role.findUnique.mockResolvedValue({ id: 'r' });
+      db.permission.findUnique.mockResolvedValue(perm(['list']));
 
       await expect(
-        service.createGrant('actor-1', {
-          roleId: 'missing',
+        service.createGrant('a', {
+          roleId: 'r',
           permissionId: 'p1',
-          actions: [],
+          actions: ['bogus'],
         }),
-      ).rejects.toThrow(NotFoundException);
-      expect(prisma.rolePermission.create).not.toHaveBeenCalled();
+      ).rejects.toThrow(BadRequestException);
     });
 
-    it('throws NotFoundException when the permission does not exist', async () => {
-      prisma.role.findUnique.mockResolvedValue({ id: 'r1' });
-      prisma.permission.findUnique.mockResolvedValue(null);
-
+    it('404s for a missing role or permission', async () => {
+      db.role.findUnique.mockResolvedValue(null);
       await expect(
-        service.createGrant('actor-1', {
-          roleId: 'r1',
-          permissionId: 'missing',
+        service.createGrant('a', {
+          roleId: 'r',
+          permissionId: 'p',
           actions: [],
         }),
-      ).rejects.toThrow(NotFoundException);
-      expect(prisma.rolePermission.create).not.toHaveBeenCalled();
+      ).rejects.toThrow('Role not found');
+
+      db.role.findUnique.mockResolvedValue({ id: 'r' });
+      db.permission.findUnique.mockResolvedValue(null);
+      await expect(
+        service.createGrant('a', {
+          roleId: 'r',
+          permissionId: 'p',
+          actions: [],
+        }),
+      ).rejects.toThrow('Permission not found');
     });
 
-    it('maps a duplicate grant to ConflictException without reloading', async () => {
-      prisma.role.findUnique.mockResolvedValue({ id: 'r1' });
-      prisma.permission.findUnique.mockResolvedValue({ id: 'p1' });
-      prisma.rolePermission.create.mockRejectedValue(makeP2002Error());
+    it('maps a duplicate grant to 409', async () => {
+      db.role.findUnique.mockResolvedValue({ id: 'r' });
+      db.permission.findUnique.mockResolvedValue(perm([]));
+      db.rolePermission.create.mockRejectedValue(uniqueViolation());
 
       await expect(
-        service.createGrant('actor-1', {
-          roleId: 'r1',
+        service.createGrant('a', {
+          roleId: 'r',
           permissionId: 'p1',
           actions: [],
         }),
       ).rejects.toThrow(ConflictException);
-      expect(rbac.reload).not.toHaveBeenCalled();
     });
 
-    it('rethrows unrelated errors from grant creation', async () => {
-      prisma.role.findUnique.mockResolvedValue({ id: 'r1' });
-      prisma.permission.findUnique.mockResolvedValue({ id: 'p1' });
-      prisma.rolePermission.create.mockRejectedValue(new Error('boom'));
-
-      await expect(
-        service.createGrant('actor-1', {
-          roleId: 'r1',
-          permissionId: 'p1',
-          actions: [],
-        }),
-      ).rejects.toThrow('boom');
-    });
-  });
-
-  describe('updateGrant', () => {
-    it('updates an existing grant and reloads', async () => {
-      prisma.rolePermission.findUnique.mockResolvedValue({ id: 'g1' });
-      prisma.rolePermission.update.mockResolvedValue({
+    it('replaces grant actions on update', async () => {
+      db.rolePermission.findUnique.mockResolvedValue({
         id: 'g1',
-        actions: ['update'],
+        permissionId: 'p1',
+      });
+      db.permission.findUnique.mockResolvedValue(perm(['list']));
+      db.rolePermission.update.mockResolvedValue({
+        id: 'g1',
+        actions: [{ action: 'list' }],
       });
 
-      const result = await service.updateGrant('actor-1', 'g1', {
-        actions: ['update'],
-      });
+      await service.updateGrant('a', 'g1', { actions: ['list'] });
 
-      expect(result.actions).toEqual(['update']);
-      expect(rbac.reload).toHaveBeenCalledTimes(1);
+      expect(db.grantAction.deleteMany).toHaveBeenCalledWith({
+        where: { grantId: 'g1' },
+      });
+      expect(db.grantAction.createMany).toHaveBeenCalled();
+      expect(invariant.guarded).toHaveBeenCalled();
     });
 
-    it('throws NotFoundException for a missing grant', async () => {
-      prisma.rolePermission.findUnique.mockResolvedValue(null);
-
+    it('404s when updating or deleting a missing grant', async () => {
+      db.rolePermission.findUnique.mockResolvedValue(null);
       await expect(
-        service.updateGrant('actor-1', 'missing', { actions: [] }),
+        service.updateGrant('a', 'g', { actions: [] }),
       ).rejects.toThrow(NotFoundException);
-      expect(prisma.rolePermission.update).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('deleteGrant', () => {
-    it('deletes an existing grant and reloads', async () => {
-      prisma.rolePermission.findUnique.mockResolvedValue({ id: 'g1' });
-
-      await service.deleteGrant('actor-1', 'g1');
-
-      expect(prisma.rolePermission.delete).toHaveBeenCalledWith({
-        where: { id: 'g1' },
-      });
-      expect(rbac.reload).toHaveBeenCalledTimes(1);
-    });
-
-    it('throws NotFoundException for a missing grant', async () => {
-      prisma.rolePermission.findUnique.mockResolvedValue(null);
-
-      await expect(service.deleteGrant('actor-1', 'missing')).rejects.toThrow(
+      await expect(service.deleteGrant('a', 'g')).rejects.toThrow(
         NotFoundException,
       );
-      expect(prisma.rolePermission.delete).not.toHaveBeenCalled();
+    });
+
+    it('deletes a grant inside the admin guard', async () => {
+      db.rolePermission.findUnique.mockResolvedValue({ id: 'g' });
+      await service.deleteGrant('a', 'g');
+      expect(db.rolePermission.delete).toHaveBeenCalledWith({
+        where: { id: 'g' },
+      });
+      expect(invariant.guarded).toHaveBeenCalled();
+      expectPolicyBumped();
+    });
+  });
+
+  describe('user roles', () => {
+    it('lists the roles of an existing user', async () => {
+      db.user.findUnique.mockResolvedValue({ id: 'u', status: 'ACTIVE' });
+      db.userRole.findMany.mockResolvedValue([{ role: { id: 'r' } }]);
+      expect(await service.listUserRoles('u')).toEqual([{ id: 'r' }]);
+    });
+
+    it('404s for an unknown user', async () => {
+      db.user.findUnique.mockResolvedValue(null);
+      await expect(service.listUserRoles('u')).rejects.toThrow(
+        NotFoundException,
+      );
+    });
+
+    it('replaces the role set inside the admin guard', async () => {
+      db.user.findUnique.mockResolvedValue({ id: 'u', status: 'ACTIVE' });
+      db.role.findMany.mockResolvedValue([{ id: 'r1' }]);
+      db.userRole.findMany.mockResolvedValue([{ roleId: 'old' }]);
+
+      await service.setUserRoles('actor', 'u', ['r1']);
+
+      expect(invariant.guarded).toHaveBeenCalled();
+      expect(db.userRole.deleteMany).toHaveBeenCalledWith({
+        where: { userId: 'u', roleId: { notIn: ['r1'] } },
+      });
+      expect(db.userRole.createMany).toHaveBeenCalledWith({
+        data: [{ userId: 'u', roleId: 'r1' }],
+        skipDuplicates: true,
+      });
+    });
+
+    it('404s when a role id does not exist', async () => {
+      db.user.findUnique.mockResolvedValue({ id: 'u', status: 'ACTIVE' });
+      db.role.findMany.mockResolvedValue([]);
+      await expect(service.setUserRoles('a', 'u', ['nope'])).rejects.toThrow(
+        'Role not found: nope',
+      );
+    });
+
+    it('refuses to assign roles to a deleted user', async () => {
+      db.user.findUnique.mockResolvedValue({ id: 'u', status: 'DELETED' });
+      await expect(service.setUserRoles('a', 'u', [])).rejects.toThrow(
+        ConflictException,
+      );
+    });
+
+    it('removes a single role, 404 when the user lacks it', async () => {
+      db.user.findUnique.mockResolvedValue({ id: 'u', status: 'ACTIVE' });
+      db.userRole.deleteMany.mockResolvedValueOnce({ count: 1 });
+      await service.removeUserRole('a', 'u', 'r');
+      expect(invariant.guarded).toHaveBeenCalled();
+
+      db.userRole.deleteMany.mockResolvedValueOnce({ count: 0 });
+      await expect(service.removeUserRole('a', 'u', 'r')).rejects.toThrow(
+        NotFoundException,
+      );
     });
   });
 });

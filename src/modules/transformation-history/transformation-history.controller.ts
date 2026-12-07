@@ -20,13 +20,14 @@ import {
   TransformationStatus,
   TransformationType,
 } from '@/generated/prisma/client';
+import { PERMISSIONS } from '@/modules/rbac/permission-catalog';
+import { PermissionGuard } from '@/modules/rbac/permission.guard';
 import { RbacService } from '@/modules/rbac/rbac.service';
+import { RequirePermission } from '@/modules/rbac/require-permission.decorator';
 
 import { listHistoryQuerySchema } from './dto/list-history.dto';
 import type { ListHistoryQuery } from './dto/list-history.dto';
 import { TransformationHistoryService } from './transformation-history.service';
-
-const HISTORY_ADMIN_PERMISSION = 'transformations.history.admin';
 
 @Controller('api/transformations')
 export class TransformationHistoryController {
@@ -37,7 +38,8 @@ export class TransformationHistoryController {
 
   @Get('history')
   @Throttle(SENSITIVE_THROTTLE)
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @RequirePermission(PERMISSIONS.TRANSFORMATIONS_HISTORY)
   async list(
     @Req() req: AuthenticatedRequest,
     @Query(new ZodValidationPipe(listHistoryQuerySchema))
@@ -47,7 +49,10 @@ export class TransformationHistoryController {
 
     if (query.userId && query.userId !== req.user.id) {
       if (
-        !(await this.rbac.hasPermission(req.user.id, HISTORY_ADMIN_PERMISSION))
+        !(await this.rbac.hasPermission(
+          req.user.id,
+          PERMISSIONS.TRANSFORMATIONS_HISTORY_ANY,
+        ))
       ) {
         throw new ForbiddenException();
       }
@@ -74,7 +79,8 @@ export class TransformationHistoryController {
   }
 
   @Get('history/:itemId/download')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @RequirePermission(PERMISSIONS.TRANSFORMATIONS_DOWNLOAD)
   async download(
     @Param('itemId') itemId: string,
     @Req() req: AuthenticatedRequest,
@@ -88,7 +94,10 @@ export class TransformationHistoryController {
     const isSelf = record.userId === req.user.id;
     if (
       !isSelf &&
-      !(await this.rbac.hasPermission(req.user.id, HISTORY_ADMIN_PERMISSION))
+      !(await this.rbac.hasPermission(
+        req.user.id,
+        PERMISSIONS.TRANSFORMATIONS_DOWNLOAD_ANY,
+      ))
     ) {
       throw new ForbiddenException();
     }

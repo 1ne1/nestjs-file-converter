@@ -1,201 +1,201 @@
+import { ServiceUnavailableException } from '@nestjs/common';
+
 import { RbacService } from './rbac.service';
 
 describe('RbacService', () => {
   let prisma: any;
+  let config: any;
   let service: RbacService;
+
+  const configValues: Record<string, number> = {
+    RBAC_POLICY_POLL_SECONDS: 5,
+    RBAC_POLICY_MAX_STALE_SECONDS: 60,
+  };
+
+  const policy = {
+    version: BigInt(3),
+    roles: [
+      {
+        name: 'admin',
+        permissions: [
+          { permission: { name: 'users' }, actions: [] },
+          { permission: { name: 'rbac' }, actions: [{ action: 'manage' }] },
+        ],
+      },
+      {
+        name: 'reader',
+        permissions: [
+          { permission: { name: 'users' }, actions: [{ action: 'list' }] },
+        ],
+      },
+    ],
+    permissions: [
+      {
+        name: 'users',
+        actions: [{ action: 'list' }, { action: 'delete_any' }],
+      },
+      { name: 'rbac', actions: [{ action: 'manage' }] },
+    ],
+  };
+
+  function givenPolicy(version = policy.version) {
+    prisma.rbacPolicyState.findUnique.mockResolvedValue({ version });
+    prisma.role.findMany.mockResolvedValue(policy.roles);
+    prisma.permission.findMany.mockResolvedValue(policy.permissions);
+  }
+
+  function givenUserRoles(...names: string[]) {
+    prisma.userRole.findMany.mockResolvedValue(
+      names.map((name) => ({ role: { name } })),
+    );
+  }
 
   beforeEach(() => {
     prisma = {
+      rbacPolicyState: { findUnique: jest.fn() },
       role: { findMany: jest.fn() },
+      permission: { findMany: jest.fn() },
       userRole: { findMany: jest.fn() },
+      $transaction: jest.fn((fn: (tx: unknown) => unknown) => fn(prisma)),
     };
-    service = new RbacService(prisma);
+    config = { get: jest.fn((key: string) => configValues[key]) };
+    service = new RbacService(prisma, config);
+    givenPolicy();
   });
 
-  describe('onModuleInit', () => {
-    it('reloads the cache on init', async () => {
-      prisma.role.findMany.mockResolvedValue([]);
-      const reloadSpy = jest.spyOn(service, 'reload');
+  afterEach(() => {
+    service.onModuleDestroy();
+    jest.useRealTimers();
+  });
+
+  describe('snapshot loading', () => {
+    it('loads the policy version and data in one repeatable-read transaction', async () => {
+      await service.reload();
+
+      expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+        isolationLevel: 'RepeatableRead',
+      });
+      expect(service.policyVersion).toBe(BigInt(3));
+    });
+
+    it('fails closed with 503 before any snapshot has loaded', async () => {
+      await expect(service.hasPermission('u', 'users@list')).rejects.toThrow(
+        ServiceUnavailableException,
+      );
+    });
+
+    it('keeps the previous snapshot when a reload fails', async () => {
+      await service.reload();
+      prisma.$transaction.mockRejectedValueOnce(new Error('db down'));
+
+      await expect(service.reload()).rejects.toThrow('db down');
+
+      givenUserRoles('admin');
+      await expect(service.hasPermission('u', 'users@list')).resolves.toBe(
+        true,
+      );
+    });
+
+    it('onModuleInit survives an initial load failure and stays closed', async () => {
+      prisma.$transaction.mockRejectedValueOnce(new Error('db down'));
 
       await service.onModuleInit();
 
-      expect(reloadSpy).toHaveBeenCalledTimes(1);
-    });
-  });
-
-  describe('reload', () => {
-    it('populates the cache from prisma data, treating an empty actions array as null', async () => {
-      prisma.role.findMany.mockResolvedValue([
-        {
-          name: 'admin',
-          permissions: [
-            { actions: [], permission: { name: 'users.read' } },
-            { actions: ['update'], permission: { name: 'users.update' } },
-          ],
-        },
-      ]);
-
-      await service.reload();
-
-      expect(service.getPermissionsForRoles(['admin'])).toEqual(
-        new Set(['users.read', 'users.update']),
+      await expect(service.hasPermission('u', 'users@list')).rejects.toThrow(
+        ServiceUnavailableException,
       );
     });
 
-    it('results in an empty cache when there are no roles', async () => {
-      prisma.role.findMany.mockResolvedValue([]);
+    it('onModuleInit loads the snapshot and starts polling', async () => {
+      jest.useFakeTimers();
+      await service.onModuleInit();
+      expect(service.policyVersion).toBe(BigInt(3));
 
-      await service.reload();
+      givenPolicy(BigInt(4));
+      await jest.advanceTimersByTimeAsync(5000);
 
-      expect(service.getPermissionsForRoles(['anything'])).toEqual(new Set());
+      expect(service.policyVersion).toBe(BigInt(4));
     });
   });
 
-  describe('getPermissionsForRoles', () => {
-    it('returns an empty set for an unknown role', async () => {
-      prisma.role.findMany.mockResolvedValue([]);
+  describe('sync', () => {
+    it('reloads only when the persisted version changed', async () => {
       await service.reload();
+      prisma.$transaction.mockClear();
 
-      expect(service.getPermissionsForRoles(['unknown'])).toEqual(new Set());
+      await service.sync();
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+
+      givenPolicy(BigInt(9));
+      await service.sync();
+      expect(service.policyVersion).toBe(BigInt(9));
     });
 
-    it('unions permissions across multiple roles', async () => {
-      prisma.role.findMany.mockResolvedValue([
-        {
-          name: 'a',
-          permissions: [{ actions: [], permission: { name: 'p1' } }],
-        },
-        {
-          name: 'b',
-          permissions: [{ actions: [], permission: { name: 'p2' } }],
-        },
-      ]);
-      await service.reload();
+    it('swallows errors so the poller keeps running', async () => {
+      prisma.rbacPolicyState.findUnique.mockRejectedValue(new Error('x'));
+      await expect(service.sync()).resolves.toBeUndefined();
+    });
 
-      expect(service.getPermissionsForRoles(['a', 'b'])).toEqual(
-        new Set(['p1', 'p2']),
+    it('turns checks into 503 when verification is stale for too long', async () => {
+      jest.useFakeTimers();
+      await service.reload();
+      givenUserRoles('admin');
+      await expect(service.hasPermission('u', 'users@list')).resolves.toBe(
+        true,
       );
-    });
-  });
 
-  describe('getRoleNamesForUser', () => {
-    it('maps userRole rows to role names', async () => {
-      prisma.userRole.findMany.mockResolvedValue([
-        { role: { name: 'admin' } },
-        { role: { name: 'editor' } },
-      ]);
+      jest.setSystemTime(Date.now() + 61_000);
 
-      const names = await service.getRoleNamesForUser('user-1');
-
-      expect(names).toEqual(['admin', 'editor']);
-      expect(prisma.userRole.findMany).toHaveBeenCalledWith({
-        where: { userId: 'user-1' },
-        include: { role: true },
-      });
-    });
-
-    it('returns an empty array when the user has no roles', async () => {
-      prisma.userRole.findMany.mockResolvedValue([]);
-
-      expect(await service.getRoleNamesForUser('user-1')).toEqual([]);
-    });
-  });
-
-  describe('getPermissionsForUser', () => {
-    it('combines role lookup with permission lookup', async () => {
-      prisma.role.findMany.mockResolvedValue([
-        {
-          name: 'admin',
-          permissions: [{ actions: [], permission: { name: 'p1' } }],
-        },
-      ]);
-      await service.reload();
-      prisma.userRole.findMany.mockResolvedValue([{ role: { name: 'admin' } }]);
-
-      expect(await service.getPermissionsForUser('user-1')).toEqual(
-        new Set(['p1']),
+      await expect(service.hasPermission('u', 'users@list')).rejects.toThrow(
+        ServiceUnavailableException,
       );
     });
   });
 
   describe('hasPermission', () => {
     beforeEach(async () => {
-      prisma.role.findMany.mockResolvedValue([
-        {
-          name: 'admin',
-          permissions: [
-            { actions: [], permission: { name: 'users.read' } },
-            { actions: ['create', 'update'], permission: { name: 'articles' } },
-          ],
-        },
-        {
-          name: 'viewer',
-          permissions: [{ actions: [], permission: { name: 'reports.view' } }],
-        },
-      ]);
       await service.reload();
     });
 
-    it('returns false when the user has no roles', async () => {
-      prisma.userRole.findMany.mockResolvedValue([]);
-
-      expect(await service.hasPermission('user-1', 'users.read')).toBe(false);
+    it('allows any existing action when the grant lists none', async () => {
+      givenUserRoles('admin');
+      expect(await service.hasPermission('u', 'users@delete_any')).toBe(true);
+      expect(await service.hasPermission('u', 'users@list')).toBe(true);
     });
 
-    it('returns false when the permission is not granted to any of the user roles', async () => {
-      prisma.userRole.findMany.mockResolvedValue([
-        { role: { name: 'viewer' } },
-      ]);
-
-      expect(await service.hasPermission('user-1', 'users.read')).toBe(false);
+    it('allows only the listed actions of a restricted grant', async () => {
+      givenUserRoles('reader');
+      expect(await service.hasPermission('u', 'users@list')).toBe(true);
+      expect(await service.hasPermission('u', 'users@delete_any')).toBe(false);
     });
 
-    it('returns false for a role name not present in the cache at all', async () => {
-      prisma.userRole.findMany.mockResolvedValue([
-        { role: { name: 'ghost-role' } },
-      ]);
-
-      expect(await service.hasPermission('user-1', 'users.read')).toBe(false);
+    it('denies actions that do not exist for the resource', async () => {
+      givenUserRoles('admin');
+      expect(await service.hasPermission('u', 'users@nonsense')).toBe(false);
+      expect(await service.hasPermission('u', 'ghost@list')).toBe(false);
     });
 
-    it('returns true when the permission is granted and no action is given, regardless of action scoping', async () => {
-      prisma.userRole.findMany.mockResolvedValue([{ role: { name: 'admin' } }]);
-
-      expect(await service.hasPermission('user-1', 'users.read')).toBe(true);
-      expect(await service.hasPermission('user-1', 'articles')).toBe(true);
+    it('grants when any one of the roles matches', async () => {
+      givenUserRoles('reader', 'admin');
+      expect(await service.hasPermission('u', 'users@delete_any')).toBe(true);
     });
 
-    it('returns true for any action when the grant has an empty actions array (all actions allowed)', async () => {
-      prisma.userRole.findMany.mockResolvedValue([{ role: { name: 'admin' } }]);
-
-      expect(
-        await service.hasPermission('user-1', 'users.read', 'delete'),
-      ).toBe(true);
+    it('denies users with no roles or unknown roles', async () => {
+      givenUserRoles();
+      expect(await service.hasPermission('u', 'users@list')).toBe(false);
+      givenUserRoles('ghost-role');
+      expect(await service.hasPermission('u', 'users@list')).toBe(false);
     });
 
-    it('returns true when the requested action is included in a restricted grant', async () => {
-      prisma.userRole.findMany.mockResolvedValue([{ role: { name: 'admin' } }]);
-
-      expect(await service.hasPermission('user-1', 'articles', 'update')).toBe(
-        true,
+    it('requires an explicit action', async () => {
+      await expect(service.hasPermission('u', 'users')).rejects.toThrow(
+        'expected resource@action',
       );
     });
+  });
 
-    it('returns false when the requested action is excluded from a restricted grant', async () => {
-      prisma.userRole.findMany.mockResolvedValue([{ role: { name: 'admin' } }]);
-
-      expect(await service.hasPermission('user-1', 'articles', 'delete')).toBe(
-        false,
-      );
-    });
-
-    it('grants access if any of the user roles matches, even when others do not', async () => {
-      prisma.userRole.findMany.mockResolvedValue([
-        { role: { name: 'viewer' } },
-        { role: { name: 'admin' } },
-      ]);
-
-      expect(await service.hasPermission('user-1', 'users.read')).toBe(true);
-    });
+  it('getRoleNamesForUser maps assignments to role names', async () => {
+    givenUserRoles('a', 'b');
+    expect(await service.getRoleNamesForUser('u')).toEqual(['a', 'b']);
   });
 });

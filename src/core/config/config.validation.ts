@@ -94,6 +94,9 @@ export const configSchema = z.object({
   IMAGE_DEFAULT_RASTER_HEIGHT: numberEnv(600),
 
   HISTORY_RETENTION_DAYS: numberEnv(90),
+
+  RBAC_POLICY_POLL_SECONDS: numberEnv(5),
+  RBAC_POLICY_MAX_STALE_SECONDS: numberEnv(60),
 });
 
 export function validateConfig(config: Record<string, unknown>) {

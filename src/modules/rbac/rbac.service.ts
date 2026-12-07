@@ -1,52 +1,142 @@
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 
+import { ConfigService } from '@/core/config/config.service';
 import { PrismaService } from '@/core/database/prisma.service';
 
+import { splitPermission } from './permission-catalog';
+
 interface Grant {
-  actions: string[] | null;
+  /** null = every action of the permission. */
+  actions: Set<string> | null;
+}
+
+interface PolicySnapshot {
+  version: bigint;
+  /** role name -> resource -> grant */
+  roles: Map<string, Map<string, Grant>>;
+  /** resource -> actions that exist for it */
+  resourceActions: Map<string, Set<string>>;
 }
 
 @Injectable()
-export class RbacService implements OnModuleInit {
+export class RbacService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(RbacService.name);
-  private rolePermissions = new Map<string, Map<string, Grant>>();
+  private snapshot: PolicySnapshot | null = null;
+  private lastVerifiedAt = 0;
+  private timer: NodeJS.Timeout | undefined;
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly config: ConfigService,
+  ) {}
 
   async onModuleInit() {
-    await this.reload();
+    try {
+      await this.reload();
+    } catch (error) {
+      // Fail closed: checks answer 503 until a snapshot can be loaded.
+      this.logger.error(
+        'Initial RBAC policy load failed',
+        error instanceof Error ? error.stack : String(error),
+      );
+    }
+
+    const intervalMs = this.config.get('RBAC_POLICY_POLL_SECONDS') * 1000;
+    this.timer = setInterval(() => void this.sync(), intervalMs);
+    this.timer.unref();
   }
 
-  async reload() {
-    const roles = await this.prisma.role.findMany({
-      include: { permissions: { include: { permission: true } } },
-    });
+  onModuleDestroy() {
+    clearInterval(this.timer);
+  }
 
-    const rolePermissions = new Map<string, Map<string, Grant>>();
-    for (const role of roles) {
+  /** Loads a consistent policy snapshot (version + data) and swaps it in atomically. */
+  async reload(): Promise<void> {
+    const loaded = await this.prisma.$transaction(
+      async (tx) => {
+        const state = await tx.rbacPolicyState.findUnique({
+          where: { id: 1 },
+        });
+        const [roles, permissions] = await Promise.all([
+          tx.role.findMany({
+            include: {
+              permissions: {
+                include: { permission: true, actions: true },
+              },
+            },
+          }),
+          tx.permission.findMany({ include: { actions: true } }),
+        ]);
+        return { version: state?.version ?? BigInt(0), roles, permissions };
+      },
+      { isolationLevel: 'RepeatableRead' },
+    );
+
+    const resourceActions = new Map<string, Set<string>>();
+    for (const permission of loaded.permissions) {
+      resourceActions.set(
+        permission.name,
+        new Set(permission.actions.map((a) => a.action)),
+      );
+    }
+
+    const roles = new Map<string, Map<string, Grant>>();
+    for (const role of loaded.roles) {
       const grants = new Map<string, Grant>();
-      for (const rolePermission of role.permissions) {
-        grants.set(rolePermission.permission.name, {
+      for (const grant of role.permissions) {
+        grants.set(grant.permission.name, {
           actions:
-            rolePermission.actions.length > 0 ? rolePermission.actions : null,
+            grant.actions.length > 0
+              ? new Set(grant.actions.map((a) => a.action))
+              : null,
         });
       }
-      rolePermissions.set(role.name, grants);
+      roles.set(role.name, grants);
     }
 
-    this.rolePermissions = rolePermissions;
-    this.logger.log(`Loaded grants for ${rolePermissions.size} role(s)`);
+    this.snapshot = { version: loaded.version, roles, resourceActions };
+    this.lastVerifiedAt = Date.now();
+    this.logger.log(
+      `Loaded RBAC policy v${loaded.version} (${roles.size} role(s))`,
+    );
   }
 
-  getPermissionsForRoles(roleNames: string[]): Set<string> {
-    const permissions = new Set<string>();
-    for (const roleName of roleNames) {
-      for (const permission of this.rolePermissions.get(roleName)?.keys() ??
-        []) {
-        permissions.add(permission);
+  /** Reloads when the persisted version differs from the loaded one. */
+  async sync(): Promise<void> {
+    try {
+      const state = await this.prisma.rbacPolicyState.findUnique({
+        where: { id: 1 },
+      });
+      const version = state?.version ?? BigInt(0);
+
+      if (!this.snapshot || this.snapshot.version !== version) {
+        await this.reload();
+        return;
       }
+      this.lastVerifiedAt = Date.now();
+    } catch (error) {
+      this.logger.warn(
+        `RBAC policy sync failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
-    return permissions;
+  }
+
+  get policyVersion(): bigint | null {
+    return this.snapshot?.version ?? null;
+  }
+
+  private requireSnapshot(): PolicySnapshot {
+    const maxStaleMs = this.config.get('RBAC_POLICY_MAX_STALE_SECONDS') * 1000;
+    if (!this.snapshot || Date.now() - this.lastVerifiedAt > maxStaleMs) {
+      throw new ServiceUnavailableException('Authorization policy unavailable');
+    }
+    return this.snapshot;
   }
 
   async getRoleNamesForUser(userId: string): Promise<string[]> {
@@ -57,30 +147,24 @@ export class RbacService implements OnModuleInit {
     return userRoles.map((userRole) => userRole.role.name);
   }
 
-  async getPermissionsForUser(userId: string): Promise<Set<string>> {
-    const roleNames = await this.getRoleNamesForUser(userId);
-    return this.getPermissionsForRoles(roleNames);
-  }
-
   /**
-   * When `action` is omitted, this checks only that the permission is
-   * granted at all - existing callers across the app do this and rely on
-   * it. When `action` is given, a grant with no `actions` recorded allows
-   * every action for that permission; otherwise the action must be listed.
+   * `permission` is a `resource@action` code from the permission catalog.
+   * A grant without listed actions allows every action that exists for the
+   * resource; otherwise only the listed ones. Unknown actions are denied.
    */
-  async hasPermission(
-    userId: string,
-    permission: string,
-    action?: string,
-  ): Promise<boolean> {
+  async hasPermission(userId: string, permission: string): Promise<boolean> {
+    const { resource, action } = splitPermission(permission);
+    const snapshot = this.requireSnapshot();
+
+    if (!snapshot.resourceActions.get(resource)?.has(action)) {
+      return false;
+    }
+
     const roleNames = await this.getRoleNamesForUser(userId);
 
     for (const roleName of roleNames) {
-      const grant = this.rolePermissions.get(roleName)?.get(permission);
-      if (!grant) {
-        continue;
-      }
-      if (!action || grant.actions === null || grant.actions.includes(action)) {
+      const grant = snapshot.roles.get(roleName)?.get(resource);
+      if (grant && (grant.actions === null || grant.actions.has(action))) {
         return true;
       }
     }

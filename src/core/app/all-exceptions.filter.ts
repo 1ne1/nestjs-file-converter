@@ -18,6 +18,7 @@ export interface ErrorBody {
 
 const PRISMA_ERROR_MAP: Record<string, { status: number; code: string }> = {
   P2002: { status: HttpStatus.CONFLICT, code: 'conflict' },
+  P2003: { status: HttpStatus.CONFLICT, code: 'conflict' },
   P2025: { status: HttpStatus.NOT_FOUND, code: 'not_found' },
 };
 

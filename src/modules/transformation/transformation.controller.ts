@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Controller,
   Get,
   PayloadTooLargeException,
@@ -20,6 +21,10 @@ import {
 } from '@/core/http/multipart-field';
 import { TransformationType } from '@/generated/prisma/client';
 import { saveFlagSchema } from '@/modules/transformation-history/dto/save-flag.dto';
+import { PERMISSIONS } from '@/modules/rbac/permission-catalog';
+import { PermissionGuard } from '@/modules/rbac/permission.guard';
+import { RbacService } from '@/modules/rbac/rbac.service';
+import { RequirePermission } from '@/modules/rbac/require-permission.decorator';
 import { TransformationHistoryService } from '@/modules/transformation-history/transformation-history.service';
 
 import { targetFormatSchema } from './dto/convert.dto';
@@ -52,6 +57,7 @@ export class TransformationController {
     private readonly conversion: WorkerConversionService,
     private readonly config: ConfigService,
     private readonly history: TransformationHistoryService,
+    private readonly rbac: RbacService,
   ) {}
 
   @Get('formats')
@@ -61,7 +67,8 @@ export class TransformationController {
   }
 
   @Post()
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @RequirePermission(PERMISSIONS.TRANSFORMATIONS_CONVERT)
   async convert(
     @Req() req: AuthenticatedRequest,
     @Res({ passthrough: true }) res: FastifyReply,
@@ -98,6 +105,16 @@ export class TransformationController {
         saveFlagSchema,
         'save must be a boolean',
       ) ?? false;
+
+    if (
+      save &&
+      !(await this.rbac.hasPermission(
+        req.user.id,
+        PERMISSIONS.TRANSFORMATIONS_SAVE,
+      ))
+    ) {
+      throw new ForbiddenException('Saving results is not permitted');
+    }
 
     if (sourceFormat === targetFormat) {
       throw new BadRequestException(

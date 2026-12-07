@@ -36,6 +36,7 @@ function makeP2025() {
 
 describe('UsersService', () => {
   let service: UsersService;
+  let adminInvariant: { guarded: jest.Mock };
   let prisma: {
     user: {
       findUnique: jest.Mock;
@@ -43,7 +44,8 @@ describe('UsersService', () => {
       update: jest.Mock;
       findMany: jest.Mock;
     };
-    userRole: { deleteMany: jest.Mock };
+    userRole: { deleteMany: jest.Mock; create: jest.Mock };
+    role: { findUnique: jest.Mock };
     $transaction: jest.Mock;
   };
   let challenges: { create: jest.Mock; verify: jest.Mock };
@@ -69,22 +71,77 @@ describe('UsersService', () => {
         update: jest.fn(),
         findMany: jest.fn(),
       },
-      userRole: { deleteMany: jest.fn() },
-      $transaction: jest.fn((ops: Promise<unknown>[]) => Promise.all(ops)),
+      userRole: { deleteMany: jest.fn(), create: jest.fn() },
+      role: { findUnique: jest.fn().mockResolvedValue(null) },
+      $transaction: jest.fn((fn: (tx: unknown) => Promise<unknown>) =>
+        fn(prisma),
+      ),
     };
     challenges = { create: jest.fn(), verify: jest.fn() };
     mail = { sendMail: jest.fn() };
 
     mockedArgon2.hash.mockResolvedValue('random-hash');
 
-    service = new UsersService(prisma as any, challenges as any, mail as any);
+    adminInvariant = {
+      guarded: jest.fn((fn: (tx: unknown) => Promise<unknown>) => fn(prisma)),
+    };
+
+    service = new UsersService(
+      prisma as any,
+      challenges as any,
+      mail as any,
+      adminInvariant as any,
+    );
   });
 
   afterEach(() => {
     jest.clearAllMocks();
   });
 
+  describe('create', () => {
+    it('creates the user and attaches the default role when it exists', async () => {
+      prisma.user.create.mockResolvedValue(buildUser());
+      prisma.role.findUnique.mockResolvedValue({ id: 'role-user' });
+
+      await service.create('a@example.com', 'hash');
+
+      expect(prisma.role.findUnique).toHaveBeenCalledWith({
+        where: { name: 'user' },
+      });
+      expect(prisma.userRole.create).toHaveBeenCalledWith({
+        data: { userId: 'user-1', roleId: 'role-user' },
+      });
+    });
+
+    it('still creates the user when the default role has not been seeded', async () => {
+      prisma.user.create.mockResolvedValue(buildUser());
+      prisma.role.findUnique.mockResolvedValue(null);
+
+      await service.create('a@example.com', 'hash');
+
+      expect(prisma.userRole.create).not.toHaveBeenCalled();
+    });
+  });
+
   describe('update', () => {
+    it('runs status downgrades inside the last-admin guard', async () => {
+      prisma.user.update.mockResolvedValue(
+        buildUser({ status: UserStatus.BLOCKED }),
+      );
+
+      await service.update('user-1', { status: UserStatus.BLOCKED });
+
+      expect(adminInvariant.guarded).toHaveBeenCalled();
+    });
+
+    it('does not take the guard for non-status updates', async () => {
+      prisma.user.update.mockResolvedValue(buildUser());
+
+      await service.update('user-1', { name: 'x' });
+
+      expect(adminInvariant.guarded).not.toHaveBeenCalled();
+    });
+
     it('updates the user and returns it', async () => {
       const updated = buildUser({ name: 'Alice' });
       prisma.user.update.mockResolvedValue(updated);

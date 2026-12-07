@@ -1,4 +1,8 @@
-import { BadRequestException, PayloadTooLargeException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  PayloadTooLargeException,
+} from '@nestjs/common';
 
 import type { AuthenticatedRequest } from '@/core/auth/jwt-auth.guard';
 
@@ -42,16 +46,19 @@ describe('ImageTransformationController', () => {
   let controller: ImageTransformationController;
   let imageConversion: { convert: jest.Mock };
   let history: { record: jest.Mock };
+  let rbac: { hasPermission: jest.Mock };
 
   beforeEach(() => {
     imageConversion = {
       convert: jest.fn().mockResolvedValue(Buffer.from('jpeg-output')),
     };
     history = { record: jest.fn().mockResolvedValue(undefined) };
+    rbac = { hasPermission: jest.fn().mockResolvedValue(true) };
 
     controller = new ImageTransformationController(
       imageConversion as never,
       history as never,
+      rbac as never,
     );
   });
 
@@ -164,6 +171,24 @@ describe('ImageTransformationController', () => {
             extension: 'jpg',
           },
         }),
+      );
+    });
+
+    it('forbids save=true without the transformations@save permission', async () => {
+      rbac.hasPermission.mockResolvedValue(false);
+      const req = buildRequest({
+        fields: {
+          targetFormat: multipartField('jpeg'),
+          save: multipartField('true'),
+        },
+      });
+
+      await expect(
+        controller.convert(req as never, buildReply() as never),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(rbac.hasPermission).toHaveBeenCalledWith(
+        'user-1',
+        'transformations@save',
       );
     });
 

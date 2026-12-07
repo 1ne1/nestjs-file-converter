@@ -2,10 +2,10 @@ import {
   Body,
   Controller,
   Delete,
-  ForbiddenException,
   Get,
   HttpCode,
   Param,
+  ParseUUIDPipe,
   Post,
   Put,
   Req,
@@ -29,21 +29,20 @@ import type {
 import { createRoleSchema, updateRoleSchema } from './dto/role.dto';
 import type { CreateRoleDto, UpdateRoleDto } from './dto/role.dto';
 import { RbacAdminService } from './rbac-admin.service';
-import { RbacService } from './rbac.service';
-
-const MANAGE_PERMISSION = 'rbac.manage';
+import { PERMISSIONS } from './permission-catalog';
+import { PermissionGuard } from './permission.guard';
+import { RequirePermission } from './require-permission.decorator';
+import { setUserRolesSchema } from './dto/user-roles.dto';
+import type { SetUserRolesDto } from './dto/user-roles.dto';
 
 @Controller('admin/rbac')
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, PermissionGuard)
+@RequirePermission(PERMISSIONS.RBAC_MANAGE)
 export class RbacAdminController {
-  constructor(
-    private readonly rbacAdmin: RbacAdminService,
-    private readonly rbac: RbacService,
-  ) {}
+  constructor(private readonly rbacAdmin: RbacAdminService) {}
 
   @Get('roles')
-  async listRoles(@Req() req: AuthenticatedRequest) {
-    await this.requireManagePermission(req);
+  listRoles() {
     return this.rbacAdmin.listRoles();
   }
 
@@ -52,7 +51,6 @@ export class RbacAdminController {
     @Req() req: AuthenticatedRequest,
     @Body(new ZodValidationPipe(createRoleSchema)) dto: CreateRoleDto,
   ) {
-    await this.requireManagePermission(req);
     return this.rbacAdmin.createRole(req.user.id, dto);
   }
 
@@ -62,7 +60,6 @@ export class RbacAdminController {
     @Param('roleId') roleId: string,
     @Body(new ZodValidationPipe(updateRoleSchema)) dto: UpdateRoleDto,
   ) {
-    await this.requireManagePermission(req);
     return this.rbacAdmin.updateRole(req.user.id, roleId, dto);
   }
 
@@ -72,13 +69,11 @@ export class RbacAdminController {
     @Req() req: AuthenticatedRequest,
     @Param('roleId') roleId: string,
   ) {
-    await this.requireManagePermission(req);
     await this.rbacAdmin.deleteRole(req.user.id, roleId);
   }
 
   @Get('permissions')
-  async listPermissions(@Req() req: AuthenticatedRequest) {
-    await this.requireManagePermission(req);
+  listPermissions() {
     return this.rbacAdmin.listPermissions();
   }
 
@@ -88,7 +83,6 @@ export class RbacAdminController {
     @Body(new ZodValidationPipe(createPermissionSchema))
     dto: CreatePermissionDto,
   ) {
-    await this.requireManagePermission(req);
     return this.rbacAdmin.createPermission(req.user.id, dto);
   }
 
@@ -99,7 +93,6 @@ export class RbacAdminController {
     @Body(new ZodValidationPipe(updatePermissionSchema))
     dto: UpdatePermissionDto,
   ) {
-    await this.requireManagePermission(req);
     return this.rbacAdmin.updatePermission(req.user.id, permissionId, dto);
   }
 
@@ -109,13 +102,11 @@ export class RbacAdminController {
     @Req() req: AuthenticatedRequest,
     @Param('permissionId') permissionId: string,
   ) {
-    await this.requireManagePermission(req);
     await this.rbacAdmin.deletePermission(req.user.id, permissionId);
   }
 
   @Get('grants')
-  async listGrants(@Req() req: AuthenticatedRequest) {
-    await this.requireManagePermission(req);
+  listGrants() {
     return this.rbacAdmin.listGrants();
   }
 
@@ -124,7 +115,6 @@ export class RbacAdminController {
     @Req() req: AuthenticatedRequest,
     @Body(new ZodValidationPipe(createGrantSchema)) dto: CreateGrantDto,
   ) {
-    await this.requireManagePermission(req);
     return this.rbacAdmin.createGrant(req.user.id, dto);
   }
 
@@ -134,7 +124,6 @@ export class RbacAdminController {
     @Param('grantId') grantId: string,
     @Body(new ZodValidationPipe(updateGrantSchema)) dto: UpdateGrantDto,
   ) {
-    await this.requireManagePermission(req);
     return this.rbacAdmin.updateGrant(req.user.id, grantId, dto);
   }
 
@@ -144,15 +133,30 @@ export class RbacAdminController {
     @Req() req: AuthenticatedRequest,
     @Param('grantId') grantId: string,
   ) {
-    await this.requireManagePermission(req);
     await this.rbacAdmin.deleteGrant(req.user.id, grantId);
   }
 
-  private async requireManagePermission(
-    req: AuthenticatedRequest,
-  ): Promise<void> {
-    if (!(await this.rbac.hasPermission(req.user.id, MANAGE_PERMISSION))) {
-      throw new ForbiddenException();
-    }
+  @Get('users/:userId/roles')
+  listUserRoles(@Param('userId', ParseUUIDPipe) userId: string) {
+    return this.rbacAdmin.listUserRoles(userId);
+  }
+
+  @Put('users/:userId/roles')
+  setUserRoles(
+    @Req() req: AuthenticatedRequest,
+    @Param('userId', ParseUUIDPipe) userId: string,
+    @Body(new ZodValidationPipe(setUserRolesSchema)) dto: SetUserRolesDto,
+  ) {
+    return this.rbacAdmin.setUserRoles(req.user.id, userId, dto.roleIds);
+  }
+
+  @Delete('users/:userId/roles/:roleId')
+  @HttpCode(204)
+  async removeUserRole(
+    @Req() req: AuthenticatedRequest,
+    @Param('userId', ParseUUIDPipe) userId: string,
+    @Param('roleId', ParseUUIDPipe) roleId: string,
+  ) {
+    await this.rbacAdmin.removeUserRole(req.user.id, userId, roleId);
   }
 }

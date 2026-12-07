@@ -28,6 +28,7 @@ import type {
 } from '@/core/challenge/dto/confirm-challenge.dto';
 import { SENSITIVE_THROTTLE } from '@/core/throttler/sensitive-throttle';
 import { ZodValidationPipe } from '@/core/validation/zod-validation.pipe';
+import { PERMISSIONS } from '@/modules/rbac/permission-catalog';
 import { RbacService } from '@/modules/rbac/rbac.service';
 
 import { initiateEmailChangeSchema } from './dto/initiate-email-change.dto';
@@ -38,10 +39,6 @@ import { updateUserSchema } from './dto/update-user.dto';
 import type { UpdateUserDto } from './dto/update-user.dto';
 import { UsersService } from './users.service';
 
-const READ_PERMISSION = 'users.read';
-const UPDATE_PERMISSION = 'users.update';
-const LIST_PERMISSION = 'users.list';
-const DELETE_PERMISSION = 'users.delete';
 const SELF_UPDATABLE_FIELDS = ['name', 'photo'] as const;
 const ADMIN_UPDATABLE_FIELDS = ['name', 'email', 'photo', 'status'] as const;
 
@@ -59,7 +56,7 @@ export class UsersController {
     @Req() req: AuthenticatedRequest,
     @Query(new ZodValidationPipe(listUsersQuerySchema)) query: ListUsersQuery,
   ) {
-    if (!(await this.rbac.hasPermission(req.user.id, LIST_PERMISSION))) {
+    if (!(await this.rbac.hasPermission(req.user.id, PERMISSIONS.USERS_LIST))) {
       throw new ForbiddenException();
     }
 
@@ -76,7 +73,7 @@ export class UsersController {
 
     if (
       !isSelf &&
-      !(await this.rbac.hasPermission(req.user.id, READ_PERMISSION))
+      !(await this.rbac.hasPermission(req.user.id, PERMISSIONS.USERS_READ_ANY))
     ) {
       throw new ForbiddenException();
     }
@@ -102,7 +99,12 @@ export class UsersController {
     let allowedFields: readonly string[] = SELF_UPDATABLE_FIELDS;
 
     if (!isSelf) {
-      if (!(await this.rbac.hasPermission(req.user.id, UPDATE_PERMISSION))) {
+      if (
+        !(await this.rbac.hasPermission(
+          req.user.id,
+          PERMISSIONS.USERS_UPDATE_ANY,
+        ))
+      ) {
         throw new ForbiddenException();
       }
       allowedFields = ADMIN_UPDATABLE_FIELDS;
@@ -209,7 +211,12 @@ export class UsersController {
       return { requiresConfirmation: true, challengeId };
     }
 
-    if (!(await this.rbac.hasPermission(req.user.id, DELETE_PERMISSION))) {
+    if (
+      !(await this.rbac.hasPermission(
+        req.user.id,
+        PERMISSIONS.USERS_DELETE_ANY,
+      ))
+    ) {
       throw new ForbiddenException();
     }
 

@@ -37,26 +37,49 @@ model Role {
 }
 
 model Permission {
-  id          String           @id @default(uuid())
-  name        String           @unique
+  id          String             @id @default(uuid())
+  name        String             @unique
   description String?
-  actions     String[]        @default([])
-  createdAt   DateTime         @default(now())
-  updatedAt   DateTime         @updatedAt
+  createdAt   DateTime           @default(now())
+  updatedAt   DateTime           @updatedAt
+  actions     PermissionAction[]
   roles       RolePermission[]
 }
 
+model PermissionAction {
+  permissionId String
+  action       String
+  permission   Permission    @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+  grantActions GrantAction[]
+
+  @@id([permissionId, action])
+}
+
 model RolePermission {
-  id           String     @id @default(uuid())
+  id           String        @id @default(uuid())
   roleId       String
   permissionId String
-  actions      String[]   @default([])
-  createdAt    DateTime   @default(now())
-  updatedAt    DateTime   @updatedAt
-  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
-  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+  role         Role          @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission   Permission    @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+  actions      GrantAction[]
 
   @@unique([roleId, permissionId])
+  @@unique([id, permissionId])
+  @@index([permissionId])
+}
+
+// An empty action set on a grant means "every action of the permission".
+// The composite FK guarantees a grant can only list actions its permission has.
+model GrantAction {
+  grantId          String
+  permissionId     String
+  action           String
+  grant            RolePermission   @relation(fields: [grantId, permissionId], references: [id, permissionId], onDelete: Cascade)
+  permissionAction PermissionAction @relation(fields: [permissionId, action], references: [permissionId, action], onDelete: Restrict)
+
+  @@id([grantId, action])
 }
 
 model UserRole {
@@ -66,6 +89,15 @@ model UserRole {
   role   Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
 
   @@id([userId, roleId])
+  @@index([roleId])
+}
+
+// Single-row table: version is bumped in the same transaction as any change
+// to roles/permissions/grants so every instance can detect a stale snapshot.
+model RbacPolicyState {
+  id        Int      @id @default(1)
+  version   BigInt   @default(1)
+  updatedAt DateTime @updatedAt
 }
 
 enum ChallengePurpose {
