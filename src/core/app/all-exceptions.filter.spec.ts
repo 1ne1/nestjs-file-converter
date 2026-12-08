@@ -155,3 +155,26 @@ describe('AllExceptionsFilter', () => {
     );
   });
 });
+
+describe('AllExceptionsFilter 5xx logging', () => {
+  it('never logs the query string of the failing request', () => {
+    const httpAdapter = {
+      getRequestMethod: jest.fn().mockReturnValue('GET'),
+      getRequestUrl: jest
+        .fn()
+        .mockReturnValue('/auth/login/confirm?challengeId=x&token=SECRET'),
+      reply: jest.fn(),
+    };
+    const filter = new AllExceptionsFilter({ httpAdapter } as any);
+    const errorSpy = jest
+      .spyOn((filter as any).logger, 'error')
+      .mockImplementation(() => undefined);
+
+    filter.catch(new Error('boom'), makeHost());
+
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    const [message] = errorSpy.mock.calls[0];
+    expect(message).toBe('GET /auth/login/confirm -> 500');
+    expect(String(message)).not.toContain('SECRET');
+  });
+});

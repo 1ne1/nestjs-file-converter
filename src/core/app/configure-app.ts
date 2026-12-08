@@ -5,6 +5,7 @@ import type { NestFastifyApplication } from '@nestjs/platform-fastify';
 
 import { ConfigService } from '@/core/config/config.service';
 import { setupApiDocs } from '@/core/docs/setup-docs';
+import { warnOnUntrustedForwardedFor } from '@/core/http/forwarded-for-warning';
 
 /**
  * Everything bootstrap does to the Fastify app besides listening, shared with
@@ -12,6 +13,8 @@ import { setupApiDocs } from '@/core/docs/setup-docs';
  */
 export async function configureApp(app: NestFastifyApplication): Promise<void> {
   const config = app.get(ConfigService);
+
+  warnOnUntrustedForwardedFor(app, config.get('TRUST_PROXY'));
 
   await app.register(compression);
 

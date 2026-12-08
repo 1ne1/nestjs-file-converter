@@ -1,4 +1,8 @@
-import { BadRequestException, ConflictException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from '@nestjs/common';
 
 import { SignedCursorService } from '@/core/pagination/signed-cursor.service';
 import {
@@ -32,10 +36,16 @@ const buildUser = (overrides: Record<string, unknown> = {}) => ({
 describe('UsersService', () => {
   let service: UsersService;
   let prisma: any;
-  let challenges: { create: jest.Mock; verify: jest.Mock };
+  let challenges: {
+    create: jest.Mock;
+    verify: jest.Mock;
+    check: jest.Mock;
+    consume: jest.Mock;
+    findConsumed: jest.Mock;
+  };
   let mail: { sendMail: jest.Mock };
   let adminInvariant: { guarded: jest.Mock };
-  let deletion: { start: jest.Mock };
+  let deletion: { start: jest.Mock; getStatus?: jest.Mock };
   let cursors: SignedCursorService;
 
   beforeEach(() => {
@@ -44,6 +54,8 @@ describe('UsersService', () => {
         findUnique: jest.fn(),
         create: jest.fn(),
         update: jest.fn(),
+        updateMany: jest.fn(),
+        findUniqueOrThrow: jest.fn(),
         findMany: jest.fn(),
       },
       userRole: { create: jest.fn() },
@@ -52,7 +64,13 @@ describe('UsersService', () => {
         fn(prisma),
       ),
     };
-    challenges = { create: jest.fn(), verify: jest.fn() };
+    challenges = {
+      create: jest.fn(),
+      verify: jest.fn(),
+      check: jest.fn(),
+      consume: jest.fn(),
+      findConsumed: jest.fn().mockResolvedValue(null),
+    };
     mail = { sendMail: jest.fn() };
     adminInvariant = {
       guarded: jest.fn((fn: (tx: unknown) => Promise<unknown>) => fn(prisma)),
@@ -107,8 +125,13 @@ describe('UsersService', () => {
   });
 
   describe('update', () => {
+    const givenUpdated = (user = buildUser()) => {
+      prisma.user.updateMany.mockResolvedValue({ count: 1 });
+      prisma.user.findUniqueOrThrow.mockResolvedValue(user);
+    };
+
     it('updates the user and returns it', async () => {
-      prisma.user.update.mockResolvedValue(buildUser({ displayName: 'Bob' }));
+      givenUpdated(buildUser({ displayName: 'Bob' }));
 
       const result = await service.update('user-1', { displayName: 'Bob' });
 
@@ -116,10 +139,41 @@ describe('UsersService', () => {
       expect(adminInvariant.guarded).not.toHaveBeenCalled();
     });
 
+    it('only touches an account that is not deleting or deleted, in the UPDATE itself', async () => {
+      givenUpdated();
+
+      await service.update('user-1', { displayName: 'Bob' });
+
+      expect(prisma.user.updateMany).toHaveBeenCalledWith({
+        where: {
+          id: 'user-1',
+          status: { notIn: [UserStatus.DELETING, UserStatus.DELETED] },
+        },
+        data: { displayName: 'Bob' },
+      });
+    });
+
+    it('409s when the account turned out to be deleting/deleted', async () => {
+      prisma.user.updateMany.mockResolvedValue({ count: 0 });
+      prisma.user.findUnique.mockResolvedValue({ id: 'user-1' });
+
+      await expect(
+        service.update('user-1', { status: UserStatus.ACTIVE }),
+      ).rejects.toThrow(ConflictException);
+      expect(prisma.user.findUniqueOrThrow).not.toHaveBeenCalled();
+    });
+
+    it('404s when the account does not exist', async () => {
+      prisma.user.updateMany.mockResolvedValue({ count: 0 });
+      prisma.user.findUnique.mockResolvedValue(null);
+
+      await expect(
+        service.update('user-1', { displayName: 'x' }),
+      ).rejects.toThrow(NotFoundException);
+    });
+
     it('runs status downgrades inside the last-admin guard', async () => {
-      prisma.user.update.mockResolvedValue(
-        buildUser({ status: UserStatus.BLOCKED }),
-      );
+      givenUpdated(buildUser({ status: UserStatus.BLOCKED }));
 
       await service.update('user-1', { status: UserStatus.BLOCKED }, 'admin');
 
@@ -127,14 +181,14 @@ describe('UsersService', () => {
     });
 
     it('maps a unique-email violation to 409', async () => {
-      prisma.user.update.mockRejectedValue(makeP2002());
+      prisma.user.updateMany.mockRejectedValue(makeP2002());
       await expect(
         service.update('user-1', { email: 'taken@example.com' }),
       ).rejects.toThrow(ConflictException);
     });
 
     it('rethrows unrelated errors', async () => {
-      prisma.user.update.mockRejectedValue(new Error('boom'));
+      prisma.user.updateMany.mockRejectedValue(new Error('boom'));
       await expect(
         service.update('user-1', { displayName: 'x' }),
       ).rejects.toThrow('boom');
@@ -179,7 +233,10 @@ describe('UsersService', () => {
         userId: 'user-1',
         email: 'new@x.com',
       });
-      prisma.user.update.mockResolvedValue(buildUser({ email: 'new@x.com' }));
+      prisma.user.updateMany.mockResolvedValue({ count: 1 });
+      prisma.user.findUniqueOrThrow.mockResolvedValue(
+        buildUser({ email: 'new@x.com' }),
+      );
 
       const user = await service.confirmEmailChange('user-1', 'c1', '123456');
 
@@ -214,7 +271,7 @@ describe('UsersService', () => {
     });
 
     it('queues the erasure job once the challenge verifies', async () => {
-      challenges.verify.mockResolvedValue({
+      challenges.check.mockResolvedValue({
         purpose: ChallengePurpose.SELF_DELETE,
         userId: 'user-1',
       });
@@ -227,12 +284,52 @@ describe('UsersService', () => {
         'key-1',
       );
 
-      expect(deletion.start).toHaveBeenCalledWith('user-1', 'user-1', 'key-1');
+      expect(deletion.start).toHaveBeenCalledWith(
+        'user-1',
+        'user-1',
+        'key-1',
+        expect.any(Function),
+      );
       expect(result.job.jobId).toBe('j1');
+
+      // The hook consumes the challenge in the deletion's transaction and
+      // records the job id on it for replays.
+      const hook = deletion.start.mock.calls[0][3];
+      const tx = {};
+      await hook(tx, { id: 'j1' });
+      expect(challenges.consume).toHaveBeenCalledWith(tx, 'c1', {
+        deletionJobId: 'j1',
+      });
+    });
+
+    it('replays the original job for an already consumed challenge', async () => {
+      challenges.findConsumed.mockResolvedValue({
+        purpose: ChallengePurpose.SELF_DELETE,
+        userId: 'user-1',
+        metadata: { deletionJobId: 'j9' },
+      });
+      deletion.getStatus = jest.fn().mockResolvedValue({ jobId: 'j9' });
+
+      const result = await service.confirmSelfDelete('user-1', 'c1', 'x');
+
+      expect(result).toMatchObject({ job: { jobId: 'j9' }, created: false });
+      expect(deletion.start).not.toHaveBeenCalled();
+      expect(challenges.check).not.toHaveBeenCalled();
+    });
+
+    it('refuses to replay a consumed challenge of another user', async () => {
+      challenges.findConsumed.mockResolvedValue({
+        purpose: ChallengePurpose.SELF_DELETE,
+        userId: 'someone-else',
+        metadata: { deletionJobId: 'j9' },
+      });
+      await expect(
+        service.confirmSelfDelete('user-1', 'c1', 'x'),
+      ).rejects.toThrow(BadRequestException);
     });
 
     it('rejects a challenge of another purpose or user', async () => {
-      challenges.verify.mockResolvedValue({
+      challenges.check.mockResolvedValue({
         purpose: ChallengePurpose.LOGIN,
         userId: 'user-1',
       });

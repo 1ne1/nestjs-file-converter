@@ -148,6 +148,10 @@ describe('RbacAdminService', () => {
 
       await service.deleteRole('a', 'r');
 
+      // Deleting a role cascades to grants and assignments, so it must hold
+      // the admin lock like every other admin-removing operation.
+      expect(invariant.guarded).toHaveBeenCalled();
+      expect(db.$transaction).not.toHaveBeenCalled();
       expect(db.role.delete).toHaveBeenCalledWith({ where: { id: 'r' } });
       expectPolicyBumped();
     });
@@ -252,6 +256,68 @@ describe('RbacAdminService', () => {
       expectPolicyBumped();
     });
 
+    it("expands 'all: true' to the permission's actions as they are now", async () => {
+      db.role.findUnique.mockResolvedValue({ id: 'r' });
+      db.permission.findUnique.mockResolvedValue(perm(['list', 'delete_any']));
+      db.rolePermission.create.mockResolvedValue({ id: 'g1' });
+      db.rolePermission.findUniqueOrThrow.mockResolvedValue({
+        id: 'g1',
+        actions: [{ action: 'list' }, { action: 'delete_any' }],
+      });
+
+      await service.createGrant('a', {
+        roleId: 'r',
+        permissionId: 'p1',
+        all: true,
+      });
+
+      expect(db.grantAction.createMany).toHaveBeenCalledWith({
+        data: [
+          { grantId: 'g1', permissionId: 'p1', action: 'list' },
+          { grantId: 'g1', permissionId: 'p1', action: 'delete_any' },
+        ],
+      });
+    });
+
+    it('never writes a grant without actions', async () => {
+      db.role.findUnique.mockResolvedValue({ id: 'r' });
+      db.permission.findUnique.mockResolvedValue(perm([]));
+
+      await expect(
+        service.createGrant('a', {
+          roleId: 'r',
+          permissionId: 'p1',
+          all: true,
+        }),
+      ).rejects.toThrow(BadRequestException);
+      await expect(
+        service.createGrant('a', {
+          roleId: 'r',
+          permissionId: 'p1',
+          actions: [],
+        }),
+      ).rejects.toThrow(BadRequestException);
+      expect(db.rolePermission.create).not.toHaveBeenCalled();
+    });
+
+    it("update with 'all: true' rewrites the grant to the current actions", async () => {
+      db.rolePermission.findUnique.mockResolvedValue({
+        id: 'g1',
+        permissionId: 'p1',
+      });
+      db.permission.findUnique.mockResolvedValue(perm(['a', 'b']));
+      db.rolePermission.update.mockResolvedValue({ id: 'g1', actions: [] });
+
+      await service.updateGrant('x', 'g1', { all: true });
+
+      expect(db.grantAction.createMany).toHaveBeenCalledWith({
+        data: [
+          { grantId: 'g1', permissionId: 'p1', action: 'a' },
+          { grantId: 'g1', permissionId: 'p1', action: 'b' },
+        ],
+      });
+    });
+
     it('rejects actions the permission does not define', async () => {
       db.role.findUnique.mockResolvedValue({ id: 'r' });
       db.permission.findUnique.mockResolvedValue(perm(['list']));
@@ -271,7 +337,7 @@ describe('RbacAdminService', () => {
         service.createGrant('a', {
           roleId: 'r',
           permissionId: 'p',
-          actions: [],
+          actions: ['list'],
         }),
       ).rejects.toThrow('Role not found');
 
@@ -281,21 +347,21 @@ describe('RbacAdminService', () => {
         service.createGrant('a', {
           roleId: 'r',
           permissionId: 'p',
-          actions: [],
+          actions: ['list'],
         }),
       ).rejects.toThrow('Permission not found');
     });
 
     it('maps a duplicate grant to 409', async () => {
       db.role.findUnique.mockResolvedValue({ id: 'r' });
-      db.permission.findUnique.mockResolvedValue(perm([]));
+      db.permission.findUnique.mockResolvedValue(perm(['list']));
       db.rolePermission.create.mockRejectedValue(uniqueViolation());
 
       await expect(
         service.createGrant('a', {
           roleId: 'r',
           permissionId: 'p1',
-          actions: [],
+          actions: ['list'],
         }),
       ).rejects.toThrow(ConflictException);
     });
@@ -323,7 +389,7 @@ describe('RbacAdminService', () => {
     it('404s when updating or deleting a missing grant', async () => {
       db.rolePermission.findUnique.mockResolvedValue(null);
       await expect(
-        service.updateGrant('a', 'g', { actions: [] }),
+        service.updateGrant('a', 'g', { actions: ['list'] }),
       ).rejects.toThrow(NotFoundException);
       await expect(service.deleteGrant('a', 'g')).rejects.toThrow(
         NotFoundException,

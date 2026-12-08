@@ -163,6 +163,92 @@ describe('WorkerConversionService', () => {
     ).rejects.toThrow('string failure');
   });
 
+  describe('queueing', () => {
+    // A pool of one thread, a deadline of 1s and tasks that take 0.7s.
+    const slowRun = () =>
+      run.mockImplementation(
+        (_request: unknown, { signal }: { signal: AbortSignal }) =>
+          new Promise((resolve, reject) => {
+            const timer = setTimeout(
+              () => resolve({ ok: true, output: new Uint8Array([1]) }),
+              700,
+            );
+            signal.addEventListener('abort', () => {
+              clearTimeout(timer);
+              reject(new Error('aborted'));
+            });
+          }),
+      );
+    const small = () => {
+      settings.CONVERT_POOL_SIZE = 1;
+      settings.CONVERT_QUEUE_LIMIT = 1;
+      settings.CONVERT_TIMEOUT_SECONDS = 1;
+      return new WorkerConversionService({
+        get: (k: string) => settings[k],
+      } as never);
+    };
+    afterEach(() => {
+      settings.CONVERT_POOL_SIZE = 3;
+      settings.CONVERT_QUEUE_LIMIT = 8;
+      settings.CONVERT_TIMEOUT_SECONDS = 30;
+    });
+
+    it('does not count the time spent waiting for a thread against the deadline', async () => {
+      jest.useFakeTimers();
+      const queued = small();
+      slowRun();
+
+      const first = queued.convert('csv', 'json', Buffer.from('a'));
+      const second = queued.convert('csv', 'json', Buffer.from('b'));
+      // The second waits 0.7s and then runs 0.7s: 1.4s in all, over the 1s
+      // deadline, yet it must succeed because its own run is under 1s.
+      await jest.advanceTimersByTimeAsync(700);
+      await jest.advanceTimersByTimeAsync(700);
+
+      await expect(first).resolves.toBeInstanceOf(Buffer);
+      await expect(second).resolves.toBeInstanceOf(Buffer);
+      expect(run).toHaveBeenCalledTimes(2);
+    });
+
+    it('still aborts a conversion that itself overruns the deadline', async () => {
+      jest.useFakeTimers();
+      const queued = small();
+      run.mockImplementation(
+        (_request: unknown, { signal }: { signal: AbortSignal }) =>
+          new Promise((_resolve, reject) =>
+            signal.addEventListener('abort', () =>
+              reject(new Error('aborted')),
+            ),
+          ),
+      );
+
+      const pending = queued.convert('csv', 'json', Buffer.from('a'));
+      const assertion = expect(pending).rejects.toBeInstanceOf(
+        GatewayTimeoutException,
+      );
+      await jest.advanceTimersByTimeAsync(1001);
+      await assertion;
+    });
+
+    it('refuses with 503 once the queue is full, and frees the slot afterwards', async () => {
+      jest.useFakeTimers();
+      const queued = small();
+      slowRun();
+
+      const first = queued.convert('csv', 'json', Buffer.from('a'));
+      const second = queued.convert('csv', 'json', Buffer.from('b'));
+      await expect(
+        queued.convert('csv', 'json', Buffer.from('c')),
+      ).rejects.toBeInstanceOf(ServiceUnavailableException);
+
+      await jest.advanceTimersByTimeAsync(1400);
+      await Promise.all([first, second]);
+      const again = queued.convert('csv', 'json', Buffer.from('d'));
+      await jest.advanceTimersByTimeAsync(700);
+      await expect(again).resolves.toBeInstanceOf(Buffer);
+    });
+  });
+
   it('destroys the pool on shutdown', async () => {
     await service.onModuleDestroy();
     expect(destroy).toHaveBeenCalled();

@@ -1,3 +1,5 @@
+import { Logger } from '@nestjs/common';
+
 import { PrismaService } from '@/core/database/prisma.service';
 
 type JobTable =
@@ -8,17 +10,91 @@ type JobTable =
 export const JOB_LEASE_SECONDS = 300;
 export const JOB_MAX_ATTEMPTS = 5;
 
+const logger = new Logger('Jobs');
+
+/**
+ * Keeps a long-running job's lease alive. The lease is 300s, but erasing a
+ * user with a large history can take longer, and an expired lease lets another
+ * instance claim the same job while this one is still working. Extends only
+ * while this worker still owns the attempt; returns a function that stops it.
+ */
+export function startHeartbeat(
+  prisma: PrismaService,
+  table: JobTable,
+  job: { id: string; attempts: number },
+  options: { leaseSeconds?: number; intervalMs?: number } = {},
+): () => void {
+  const leaseSeconds = options.leaseSeconds ?? JOB_LEASE_SECONDS;
+  const intervalMs = options.intervalMs ?? (leaseSeconds * 1000) / 3;
+  const timer = setInterval(() => {
+    prisma
+      .$executeRawUnsafe(
+        `UPDATE "${table}"
+         SET "lockedUntil" = now() + make_interval(secs => $1)
+         WHERE "id" = $2 AND "status" = 'RUNNING' AND "attempts" = $3`,
+        leaseSeconds,
+        job.id,
+        job.attempts,
+      )
+      .catch((error: unknown) => {
+        logger.warn(
+          `${table} ${job.id} lease renewal failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+  }, intervalMs);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
+export interface ClaimOptions<T> {
+  /**
+   * Called with jobs whose worker died (lease expired) on their final
+   * attempt. They are already marked FAILED; use this for table-specific
+   * cleanup. Failures are logged and do not stop the claim.
+   */
+  onExhausted?: (jobs: T[]) => Promise<void>;
+}
+
 /**
  * Atomically claims due jobs for this worker. `FOR UPDATE SKIP LOCKED` lets
  * any number of instances poll concurrently without double-processing, and
- * the lease re-offers jobs whose worker died mid-run.
+ * the lease re-offers jobs whose worker died mid-run, up to JOB_MAX_ATTEMPTS:
+ * a job that keeps crashing its worker is failed (and logged as an alert)
+ * instead of being re-claimed forever.
  */
 export async function claimJobs<T extends { id: string }>(
   prisma: PrismaService,
   table: JobTable,
   limit: number,
+  options: ClaimOptions<T> = {},
 ): Promise<T[]> {
   // `table` is a closed union of literals, never user input.
+  const exhausted = await prisma.$queryRawUnsafe<T[]>(
+    `UPDATE "${table}"
+     SET "status" = 'FAILED',
+         "lockedUntil" = NULL,
+         "lastError" = 'Worker lease expired on the final attempt'
+     WHERE "id" IN (
+       SELECT "id" FROM "${table}"
+       WHERE "status" = 'RUNNING' AND "lockedUntil" < now() AND "attempts" >= $1
+       FOR UPDATE SKIP LOCKED
+     )
+     RETURNING *`,
+    JOB_MAX_ATTEMPTS,
+  );
+  for (const job of exhausted) {
+    logger.error(
+      `ALERT ${table} ${job.id} failed permanently: its worker died on every one of ${JOB_MAX_ATTEMPTS} attempts`,
+    );
+  }
+  if (exhausted.length > 0 && options.onExhausted) {
+    await options.onExhausted(exhausted).catch((error: unknown) => {
+      logger.error(
+        `${table} exhausted-job cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
+  }
+
   return prisma.$queryRawUnsafe<T[]>(
     `UPDATE "${table}"
      SET "status" = 'RUNNING',
@@ -27,7 +103,7 @@ export async function claimJobs<T extends { id: string }>(
      WHERE "id" IN (
        SELECT "id" FROM "${table}"
        WHERE ("status" = 'PENDING' AND "nextAttemptAt" <= now())
-          OR ("status" = 'RUNNING' AND "lockedUntil" < now())
+          OR ("status" = 'RUNNING' AND "lockedUntil" < now() AND "attempts" < $3)
        ORDER BY "nextAttemptAt"
        LIMIT $2
        FOR UPDATE SKIP LOCKED
@@ -35,6 +111,7 @@ export async function claimJobs<T extends { id: string }>(
      RETURNING *`,
     JOB_LEASE_SECONDS,
     limit,
+    JOB_MAX_ATTEMPTS,
   );
 }
 

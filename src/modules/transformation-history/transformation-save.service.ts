@@ -48,6 +48,13 @@ export class TransformationSaveService {
       this.prisma,
       'TransformationSaveJob',
       limit,
+      {
+        // A worker that died on the final attempt: same terminal outcome as a
+        // caught failure on the final attempt.
+        onExhausted: async (dead) => {
+          for (const job of dead) await this.failTerminally(job);
+        },
+      },
     );
 
     for (const job of jobs) {
@@ -75,6 +82,36 @@ export class TransformationSaveService {
     return jobs.length;
   }
 
+  /**
+   * Gives up on a save: the history row records FAILED without a file, and
+   * the object that may already have been uploaded is queued for deletion in
+   * the same transaction, so a failed save never leaves an orphan in storage.
+   */
+  private async failTerminally(
+    job: { id: string; historyId: string; storageKey: string },
+    /** The attempt this worker owns; omitted for jobs the reaper already failed. */
+    attempt?: number,
+  ): Promise<void> {
+    await this.prisma.$transaction(async (tx) => {
+      const { count } = await tx.transformationSaveJob.deleteMany({
+        where:
+          attempt === undefined
+            ? { id: job.id }
+            : { id: job.id, status: JobStatus.RUNNING, attempts: attempt },
+      });
+      // Someone else owns the job now (our lease expired): not ours to fail.
+      if (count === 0) return;
+
+      await tx.transformationHistory.updateMany({
+        where: { id: job.historyId },
+        data: { saveState: SaveState.FAILED, fileId: null },
+      });
+      await tx.storageCleanupJob.create({
+        data: { storageKey: job.storageKey },
+      });
+    });
+  }
+
   private async handleFailure(job: ClaimedSaveJob, error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
     this.logger.warn(
@@ -82,18 +119,13 @@ export class TransformationSaveService {
     );
 
     if (job.attempts >= JOB_MAX_ATTEMPTS) {
-      await this.prisma.$transaction([
-        this.prisma.transformationHistory.updateMany({
-          where: { id: job.historyId },
-          data: { saveState: SaveState.FAILED, fileId: null },
-        }),
-        this.prisma.transformationSaveJob.deleteMany({ where: { id: job.id } }),
-      ]);
+      await this.failTerminally(job, job.attempts);
       return;
     }
 
-    await this.prisma.transformationSaveJob.update({
-      where: { id: job.id },
+    // Only the worker that still owns this attempt may reschedule it.
+    await this.prisma.transformationSaveJob.updateMany({
+      where: { id: job.id, status: JobStatus.RUNNING, attempts: job.attempts },
       data: {
         status: JobStatus.PENDING,
         nextAttemptAt: backoffDate(job.attempts),

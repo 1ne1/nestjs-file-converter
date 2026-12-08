@@ -2,8 +2,10 @@ import {
   CanActivate,
   ExecutionContext,
   Injectable,
+  SetMetadata,
   UnauthorizedException,
 } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
 import { JwtService } from '@nestjs/jwt';
 import { FastifyRequest } from 'fastify';
 
@@ -17,6 +19,15 @@ export interface AuthenticatedUser {
   email: string;
 }
 
+export const ALLOW_DELETING_KEY = 'auth:allowDeleting';
+
+/**
+ * Lets a user whose account is DELETING through the guard on this route, so a
+ * client whose deletion was accepted can still learn its job (idempotent
+ * replay, status). Everything else keeps requiring an ACTIVE account.
+ */
+export const AllowDeleting = () => SetMetadata(ALLOW_DELETING_KEY, true);
+
 export type AuthenticatedRequest = FastifyRequest & { user: AuthenticatedUser };
 
 @Injectable()
@@ -25,6 +36,7 @@ export class JwtAuthGuard implements CanActivate {
     private readonly jwt: JwtService,
     private readonly config: ConfigService,
     private readonly users: UsersService,
+    private readonly reflector: Reflector,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -49,7 +61,14 @@ export class JwtAuthGuard implements CanActivate {
 
     const user = await this.users.findById(payload.sub);
 
-    if (!user || user.status !== UserStatus.ACTIVE) {
+    const allowDeleting = this.reflector.getAllAndOverride<boolean>(
+      ALLOW_DELETING_KEY,
+      [context.getHandler(), context.getClass()],
+    );
+    const admitted =
+      user?.status === UserStatus.ACTIVE ||
+      (allowDeleting === true && user?.status === UserStatus.DELETING);
+    if (!user || !admitted) {
       throw new UnauthorizedException();
     }
 

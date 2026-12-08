@@ -6,6 +6,7 @@ import * as argon2 from 'argon2';
 import { PrismaService } from '@/core/database/prisma.service';
 import { StorageService } from '@/core/storage/storage.service';
 import { UserStatus } from '@/generated/prisma/client';
+import { avatarPrefix } from '@/modules/users/user-photo.service';
 
 import { UserEraser, UserErasureRegistry } from './user-eraser';
 
@@ -36,6 +37,30 @@ export class PhotoEraser implements UserEraser, OnModuleInit {
         data: { photoKey: null },
       });
     }
+  }
+}
+
+/**
+ * Runs after the tombstone: from then on every avatar write is refused (the
+ * user row is DELETED), so sweeping the user's whole prefix removes objects
+ * orphaned by replace races or crashed uploads that no row points at.
+ */
+@Injectable()
+export class AvatarPrefixEraser implements UserEraser, OnModuleInit {
+  readonly name = 'avatar-prefix-sweep';
+  readonly order = 110;
+
+  constructor(
+    private readonly registry: UserErasureRegistry,
+    private readonly storage: StorageService,
+  ) {}
+
+  onModuleInit() {
+    this.registry.register(this);
+  }
+
+  async erase(userId: string): Promise<void> {
+    await this.storage.deletePrefix(avatarPrefix(userId));
   }
 }
 

@@ -18,6 +18,8 @@ describe('TransformationHistoryService', () => {
       findMany: jest.Mock;
       findUnique: jest.Mock;
     };
+    $queryRaw: jest.Mock;
+    $transaction: jest.Mock;
   };
   let storage: { upload: jest.Mock; download: jest.Mock; delete: jest.Mock };
   let config: { get: jest.Mock };
@@ -33,6 +35,8 @@ describe('TransformationHistoryService', () => {
         findMany: jest.fn(),
         findUnique: jest.fn(),
       },
+      $queryRaw: jest.fn().mockResolvedValue([{ status: 'ACTIVE' }]),
+      $transaction: jest.fn((fn: (tx: unknown) => unknown) => fn(prisma)),
     };
     storage = {
       upload: jest.fn().mockResolvedValue(undefined),
@@ -123,6 +127,23 @@ describe('TransformationHistoryService', () => {
       expect(data.saveState).toBe('FAILED');
       expect(data.saveJob).toBeUndefined();
       expect(data.fileId).toBeUndefined();
+    });
+
+    it.each(['DELETING', 'DELETED'])(
+      'writes nothing for an account that is %s',
+      async (status) => {
+        prisma.$queryRaw.mockResolvedValue([{ status }]);
+
+        await service.record(baseParams);
+
+        expect(prisma.transformationHistory.create).not.toHaveBeenCalled();
+      },
+    );
+
+    it('writes nothing when the account row is gone', async () => {
+      prisma.$queryRaw.mockResolvedValue([]);
+      await service.record(baseParams);
+      expect(prisma.transformationHistory.create).not.toHaveBeenCalled();
     });
 
     it('swallows a Prisma failure without throwing', async () => {

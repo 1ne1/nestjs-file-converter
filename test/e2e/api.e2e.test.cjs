@@ -27,16 +27,20 @@ describe('API (e2e, real Postgres + S3)', () => {
 
   describe('seed', () => {
     it('creates every catalog permission, the admin and user roles and the bootstrap admin', async () => {
-      const { PERMISSION_CATALOG, ADMIN_ROLE, DEFAULT_USER_ROLE } = dist(
+      const { ADMIN_ROLE, DEFAULT_USER_ROLE, ALL_PERMISSION_CODES } = dist(
         'modules/rbac/permission-catalog',
       );
-      const permissions = await prisma.permission.findMany();
-      const expected = Object.values(PERMISSION_CATALOG ?? {});
-      if (expected.length > 0) {
-        const names = new Set(permissions.map((p) => p.name));
-        for (const entry of expected) {
-          assert.ok(names.has(entry.name ?? entry), `missing permission ${entry.name ?? entry}`);
-        }
+      const permissions = await prisma.permission.findMany({
+        include: { actions: true },
+      });
+      const have = new Set(
+        permissions.flatMap((p) =>
+          p.actions.map((a) => `${p.name}@${a.action}`),
+        ),
+      );
+      assert.ok(ALL_PERMISSION_CODES.length >= 13);
+      for (const code of ALL_PERMISSION_CODES) {
+        assert.ok(have.has(code), `missing permission ${code}`);
       }
       assert.ok(permissions.length > 0);
       const roles = await prisma.role.findMany();
@@ -85,9 +89,14 @@ describe('API (e2e, real Postgres + S3)', () => {
     it('does not reveal whether an email exists on bad login', async () => {
       const { email } = await registerUser(fastify);
       const c = client(fastify);
-      const wrongPassword = await c.post('/auth/login', { json: { email, password: 'wrong-password-123' } });
+      const wrongPassword = await c.post('/auth/login', {
+        json: { email, password: 'wrong-password-123' },
+      });
       const unknownUser = await c.post('/auth/login', {
-        json: { email: 'nobody-here@example.com', password: 'wrong-password-123' },
+        json: {
+          email: 'nobody-here@example.com',
+          password: 'wrong-password-123',
+        },
       });
       assert.equal(wrongPassword.status, 401);
       assert.equal(unknownUser.status, 401);
@@ -101,10 +110,17 @@ describe('API (e2e, real Postgres + S3)', () => {
       const bob = await registerUser(fastify, 'bob');
       assert.equal((await alice.c.get(`/users/${bob.id}`)).status, 403);
       assert.equal(
-        (await alice.c.patch(`/users/${bob.id}`, { json: { displayName: 'pwned' } })).status,
+        (
+          await alice.c.patch(`/users/${bob.id}`, {
+            json: { displayName: 'pwned' },
+          })
+        ).status,
         403,
       );
-      assert.equal((await alice.c.delete(`/users/${bob.id}/photo`)).status, 403);
+      assert.equal(
+        (await alice.c.delete(`/users/${bob.id}/photo`)).status,
+        403,
+      );
     });
 
     it('forbids a regular user from the admin API', async () => {
@@ -128,10 +144,13 @@ describe('API (e2e, real Postgres + S3)', () => {
           expiresAt: new Date(Date.now() + 86_400_000),
         },
       });
-      const res = await alice.c.get(`/api/transformations/history/${row.id}/download`);
+      const res = await alice.c.get(
+        `/api/transformations/history/${row.id}/download`,
+      );
       assert.equal(res.status, 403);
       assert.equal(
-        (await alice.c.get(`/admin/users/${bob.id}/transformations/history`)).status,
+        (await alice.c.get(`/admin/users/${bob.id}/transformations/history`))
+          .status,
         403,
       );
       const own = await alice.c.get('/api/transformations/history');
@@ -145,7 +164,8 @@ describe('API (e2e, real Postgres + S3)', () => {
       assert.equal((await admin.c.get(`/users/${id}`)).status, 200);
       assert.equal((await admin.c.get('/admin/rbac/roles')).status, 200);
       assert.equal(
-        (await admin.c.get(`/admin/users/${id}/transformations/history`)).status,
+        (await admin.c.get(`/admin/users/${id}/transformations/history`))
+          .status,
         200,
       );
     });
@@ -155,7 +175,10 @@ describe('API (e2e, real Postgres + S3)', () => {
     it('rejects registering an email twice (case-insensitively)', async () => {
       const { email } = await registerUser(fastify);
       const res = await client(fastify).post('/auth/register', {
-        json: { email: email.toUpperCase(), password: 'correct-horse-battery-1' },
+        json: {
+          email: email.toUpperCase(),
+          password: 'correct-horse-battery-1',
+        },
       });
       assert.equal(res.status, 409);
     });
@@ -169,7 +192,9 @@ describe('API (e2e, real Postgres + S3)', () => {
       await prisma.userRole.deleteMany({
         where: { roleId: adminRole.id, userId: { not: admin.id } },
       });
-      const res = await admin.c.delete(`/admin/rbac/users/${admin.id}/roles/${adminRole.id}`);
+      const res = await admin.c.delete(
+        `/admin/rbac/users/${admin.id}/roles/${adminRole.id}`,
+      );
       assert.equal(res.status, 409);
       assert.equal(res.body.code, 'last_admin');
     });
@@ -179,7 +204,10 @@ describe('API (e2e, real Postgres + S3)', () => {
     it('rejects an unsupported extension with 415', async () => {
       const { c } = await registerUser(fastify);
       const m = multipart('data.exe', 'MZ...', { targetFormat: 'json' });
-      const res = await c.post('/api/convert', { body: m.body, headers: m.headers });
+      const res = await c.post('/api/convert', {
+        body: m.body,
+        headers: m.headers,
+      });
       assert.equal(res.status, 415);
     });
 
@@ -187,14 +215,20 @@ describe('API (e2e, real Postgres + S3)', () => {
       const { c } = await registerUser(fastify);
       const big = 'a,b\n' + '1,2\n'.repeat(1000); // > 2048 bytes
       const m = multipart('big.csv', big, { targetFormat: 'json' });
-      const res = await c.post('/api/convert', { body: m.body, headers: m.headers });
+      const res = await c.post('/api/convert', {
+        body: m.body,
+        headers: m.headers,
+      });
       assert.equal(res.status, 413);
     });
 
     it('converts a small CSV to JSON and records history', async () => {
       const { c } = await registerUser(fastify);
       const m = multipart('ok.csv', 'a,b\n1,2\n', { targetFormat: 'json' });
-      const res = await c.post('/api/convert', { body: m.body, headers: m.headers });
+      const res = await c.post('/api/convert', {
+        body: m.body,
+        headers: m.headers,
+      });
       assert.equal(res.status, 201);
       assert.deepEqual(JSON.parse(res.raw.toString()), [{ a: '1', b: '2' }]);
       const history = await c.get('/api/transformations/history');
@@ -207,14 +241,22 @@ describe('API (e2e, real Postgres + S3)', () => {
       const svg =
         '<svg xmlns="http://www.w3.org/2000/svg"><use href="http://evil.example/x.svg#a"/></svg>';
       const m = multipart('x.svg', svg, { targetFormat: 'png' });
-      const res = await c.post('/api/images/convert', { body: m.body, headers: m.headers });
+      const res = await c.post('/api/images/convert', {
+        body: m.body,
+        headers: m.headers,
+      });
       assert.equal(res.status, 400);
     });
 
     it('rejects an image whose content does not match its extension with 400', async () => {
       const { c } = await registerUser(fastify);
-      const m = multipart('fake.png', 'definitely not a png', { targetFormat: 'jpeg' });
-      const res = await c.post('/api/images/convert', { body: m.body, headers: m.headers });
+      const m = multipart('fake.png', 'definitely not a png', {
+        targetFormat: 'jpeg',
+      });
+      const res = await c.post('/api/images/convert', {
+        body: m.body,
+        headers: m.headers,
+      });
       assert.equal(res.status, 400);
     });
   });
@@ -227,9 +269,14 @@ describe('API (e2e, real Postgres + S3)', () => {
         origin: 'https://evil.example',
       });
       assert.equal(res.status, 403);
-      const noOrigin = await c.patch(`/users/${id}`, { json: { displayName: 'x' }, origin: null });
+      const noOrigin = await c.patch(`/users/${id}`, {
+        json: { displayName: 'x' },
+        origin: null,
+      });
       assert.equal(noOrigin.status, 403);
-      const ok = await c.patch(`/users/${id}`, { json: { displayName: 'fine' } });
+      const ok = await c.patch(`/users/${id}`, {
+        json: { displayName: 'fine' },
+      });
       assert.equal(ok.status, 200);
     });
 
@@ -257,7 +304,10 @@ describe('API (e2e, real Postgres + S3)', () => {
       for (const key of ['code', 'message', 'statusCode', 'traceId']) {
         assert.ok(key in res.body, `error body has ${key}`);
       }
-      assert.doesNotMatch(JSON.stringify(res.body), /prisma|stack|node_modules/i);
+      assert.doesNotMatch(
+        JSON.stringify(res.body),
+        /prisma|stack|node_modules/i,
+      );
     });
   });
 });

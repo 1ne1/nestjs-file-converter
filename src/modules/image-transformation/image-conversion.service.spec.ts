@@ -3,6 +3,8 @@ import sharp from 'sharp';
 import { ConfigService } from '@/core/config/config.service';
 
 import { ImageConversionService } from './image-conversion.service';
+import { renderSvg } from './svg-render';
+import type { SvgRasteriserService } from './svg-rasteriser.service';
 
 describe('ImageConversionService', () => {
   let configValues: Record<string, unknown>;
@@ -52,7 +54,11 @@ describe('ImageConversionService', () => {
     config = {
       get: (key: string) => configValues[key],
     } as unknown as ConfigService;
-    service = new ImageConversionService(config);
+    // Same render function the child process runs, minus the process: the
+    // real child (kill on timeout, queueing) is covered by its own spec and
+    // by the e2e suite.
+    const rasteriser = { render: renderSvg } as unknown as SvgRasteriserService;
+    service = new ImageConversionService(config, rasteriser);
   });
 
   it('converts png to jpeg', async () => {
@@ -105,19 +111,20 @@ describe('ImageConversionService', () => {
     expect(metadata.height).toBe(40);
   });
 
-  it('clamps svg rasterization to the configured maximum dimensions when no explicit size is given', async () => {
-    configValues.IMAGE_MAX_RASTER_WIDTH = 15;
-    configValues.IMAGE_MAX_RASTER_HEIGHT = 15;
+  it('keeps the output within the configured maximum when only one dimension is given', async () => {
+    configValues.IMAGE_MAX_RASTER_WIDTH = 100;
+    configValues.IMAGE_MAX_RASTER_HEIGHT = 100;
 
     const output = await service.convert({
       buffer: svg(),
       extFormat: 'svg',
       targetFormat: 'png',
+      width: 40,
     });
 
     const metadata = await sharp(output).metadata();
-    expect(metadata.width).toBe(15);
-    expect(metadata.height).toBe(15);
+    expect(metadata.width).toBe(40);
+    expect(metadata.height).toBe(30);
   });
 
   it('rejects when requested dimensions exceed the configured maximum', async () => {
@@ -134,6 +141,75 @@ describe('ImageConversionService', () => {
       }),
     ).rejects.toMatchObject({
       message: 'Requested dimensions exceed the maximum of 100x100',
+    });
+  });
+
+  it('rejects an svg whose intrinsic size exceeds the raster limit with 400', async () => {
+    configValues.IMAGE_MAX_RASTER_WIDTH = 100;
+    configValues.IMAGE_MAX_RASTER_HEIGHT = 100;
+    const huge = Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="5000" height="50"><rect width="5" height="5"/></svg>',
+    );
+
+    await expect(
+      service.convert({ buffer: huge, extFormat: 'svg', targetFormat: 'png' }),
+    ).rejects.toMatchObject({
+      status: 400,
+      message: 'SVG dimensions exceed the maximum of 100x100',
+    });
+  });
+
+  it('still judges a size it could not read from the attributes (em units) after parsing', async () => {
+    configValues.IMAGE_MAX_RASTER_WIDTH = 100;
+    configValues.IMAGE_MAX_RASTER_HEIGHT = 100;
+    const huge = Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="500em" height="5em"><rect width="5" height="5"/></svg>',
+    );
+
+    await expect(
+      service.convert({ buffer: huge, extFormat: 'svg', targetFormat: 'png' }),
+    ).rejects.toMatchObject({
+      status: 400,
+      message: expect.stringMatching(/^SVG dimensions \d+x\d+ exceed/),
+    });
+  });
+
+  it('rejects an svg with an absurd intrinsic size without drawing it', async () => {
+    const huge = Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="1000000000" height="1000000000"/>',
+    );
+
+    await expect(
+      service.convert({ buffer: huge, extFormat: 'svg', targetFormat: 'png' }),
+    ).rejects.toMatchObject({ status: 400 });
+  });
+
+  it('rasterizes an svg that embeds a data: png', async () => {
+    const dot = (await redPng()).toString('base64');
+    const output = await service.convert({
+      buffer: svg(
+        `<image width="5" height="5" href="data:image/png;base64,${dot}"/>`,
+      ),
+      extFormat: 'svg',
+      targetFormat: 'png',
+    });
+
+    expect((await sharp(output).metadata()).format).toBe('png');
+  });
+
+  it('rejects an svg embedding bytes that are not the image they claim to be', async () => {
+    const lie = Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>',
+    ).toString('base64');
+    await expect(
+      service.convert({
+        buffer: svg(`<image href="data:image/png;base64,${lie}"/>`),
+        extFormat: 'svg',
+        targetFormat: 'png',
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+      message: 'SVG embeds an unsupported image',
     });
   });
 

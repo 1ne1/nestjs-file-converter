@@ -5,8 +5,16 @@ import { Prisma, UserStatus } from '@/generated/prisma/client';
 
 import { splitPermission, PERMISSIONS } from './permission-catalog';
 
-// Arbitrary constant: serialises every operation that can remove an admin.
-const ADMIN_LOCK_KEY = 7_201_101;
+// Arbitrary constant: serialises every operation that can remove an admin
+// (and the seed, which can add one).
+export const ADMIN_LOCK_KEY = 7_201_101;
+
+/**
+ * The advisory lock is taken inside the transaction, so waiting for it counts
+ * against Prisma's default 5s transaction timeout; a burst of bulk deletions
+ * would otherwise fail with P2028 (a 500) just for queueing.
+ */
+export const ADMIN_TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 } as const;
 
 const { resource: MANAGE_RESOURCE, action: MANAGE_ACTION } = splitPermission(
   PERMISSIONS.RBAC_MANAGE,
@@ -24,10 +32,7 @@ const MANAGER_WHERE: Prisma.UserWhereInput = {
               name: MANAGE_RESOURCE,
               actions: { some: { action: MANAGE_ACTION } },
             },
-            OR: [
-              { actions: { none: {} } },
-              { actions: { some: { action: MANAGE_ACTION } } },
-            ],
+            actions: { some: { action: MANAGE_ACTION } },
           },
         },
       },
@@ -66,6 +71,6 @@ export class AdminInvariantService {
         });
       }
       return result;
-    });
+    }, ADMIN_TX_OPTIONS);
   }
 }

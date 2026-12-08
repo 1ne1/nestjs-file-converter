@@ -27,20 +27,27 @@ function buildRequest(
     fileResolved = true,
   } = overrides;
 
-  const file = fileResolved
-    ? {
+  // Fields follow the file, as they do for a client that appends them last.
+  // eslint-disable-next-line @typescript-eslint/require-await
+  async function* parts() {
+    if (fileResolved) {
+      yield {
+        type: 'file' as const,
         filename,
-        fields,
         file: (async function* () {
           yield await toBuffer();
         })(),
-      }
-    : undefined;
+      };
+    }
+    for (const [fieldname, field] of Object.entries(fields)) {
+      yield { ...(field as object), fieldname };
+    }
+  }
 
   return {
-    file: jest.fn().mockResolvedValue(file),
+    parts,
     user: { id: 'user-1', email: 'user1@example.com' },
-  } as unknown as AuthenticatedRequest & { file: jest.Mock };
+  } as unknown as AuthenticatedRequest;
 }
 
 function buildReply() {

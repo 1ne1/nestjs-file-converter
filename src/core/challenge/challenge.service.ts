@@ -81,7 +81,12 @@ export class ChallengeService {
     return { challengeId: challenge.id, secret };
   }
 
-  async verify(challengeId: string, secret: string): Promise<EmailChallenge> {
+  /**
+   * Checks the secret and counts the attempt, but does not consume the
+   * challenge. The attempt is committed on its own so a caller that later
+   * rolls back a surrounding transaction cannot reset the brute-force budget.
+   */
+  async check(challengeId: string, secret: string): Promise<EmailChallenge> {
     const challenge = await this.prisma.emailChallenge.findUnique({
       where: { id: challengeId },
     });
@@ -94,11 +99,70 @@ export class ChallengeService {
       throw new BadRequestException('Invalid or expired code');
     }
 
-    // Claim an attempt atomically *before* checking the secret, so parallel
-    // requests cannot verify more than maxAttempts guesses.
+    await this.claimAttempt(challenge);
+
+    if (!(await argon2.verify(challenge.secretHash, secret))) {
+      throw new BadRequestException('Invalid or expired code');
+    }
+
+    return { ...challenge, attempts: challenge.attempts + 1 };
+  }
+
+  /**
+   * Single-use: only one concurrent request can flip consumedAt. Runs on the
+   * caller's transaction so consumption commits (or rolls back) together with
+   * the action the challenge authorised.
+   */
+  async consume(
+    db: Pick<Prisma.TransactionClient, 'emailChallenge'>,
+    challengeId: string,
+    metadata?: Prisma.InputJsonValue,
+  ): Promise<void> {
+    const consumed = await db.emailChallenge.updateMany({
+      where: { id: challengeId, consumedAt: null },
+      data: { consumedAt: new Date(), ...(metadata ? { metadata } : {}) },
+    });
+    if (consumed.count !== 1) {
+      throw new BadRequestException('Invalid or expired code');
+    }
+  }
+
+  /**
+   * For idempotent replays: returns an already consumed challenge when the
+   * secret still matches (each try counts against the attempt budget), or
+   * null when the challenge is unknown, unconsumed or the secret is wrong.
+   */
+  async findConsumed(
+    challengeId: string,
+    secret: string,
+  ): Promise<EmailChallenge | null> {
+    const challenge = await this.prisma.emailChallenge.findUnique({
+      where: { id: challengeId },
+    });
+    if (!challenge?.consumedAt) return null;
+
+    const claimed = await this.prisma.emailChallenge.updateMany({
+      where: { id: challengeId, attempts: { lt: challenge.maxAttempts } },
+      data: { attempts: { increment: 1 } },
+    });
+    if (claimed.count !== 1) return null;
+
+    return (await argon2.verify(challenge.secretHash, secret))
+      ? challenge
+      : null;
+  }
+
+  async verify(challengeId: string, secret: string): Promise<EmailChallenge> {
+    const challenge = await this.check(challengeId, secret);
+    await this.consume(this.prisma, challengeId);
+    return { ...challenge, consumedAt: new Date() };
+  }
+
+  /** Claims an attempt atomically *before* the secret is checked. */
+  private async claimAttempt(challenge: EmailChallenge): Promise<void> {
     const claimed = await this.prisma.emailChallenge.updateMany({
       where: {
-        id: challengeId,
+        id: challenge.id,
         consumedAt: null,
         attempts: { lt: challenge.maxAttempts },
         expiresAt: { gt: new Date() },
@@ -113,24 +177,5 @@ export class ChallengeService {
           : 'Invalid or expired code',
       );
     }
-
-    const matches = await argon2.verify(challenge.secretHash, secret);
-
-    if (!matches) {
-      throw new BadRequestException('Invalid or expired code');
-    }
-
-    // Single-use: only one concurrent request can flip consumedAt.
-    const consumedAt = new Date();
-    const consumed = await this.prisma.emailChallenge.updateMany({
-      where: { id: challengeId, consumedAt: null },
-      data: { consumedAt },
-    });
-
-    if (consumed.count !== 1) {
-      throw new BadRequestException('Invalid or expired code');
-    }
-
-    return { ...challenge, attempts: challenge.attempts + 1, consumedAt };
   }
 }

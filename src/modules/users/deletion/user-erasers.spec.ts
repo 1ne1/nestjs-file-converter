@@ -3,6 +3,7 @@ import { UserStatus } from '@/generated/prisma/client';
 import { UserErasureRegistry } from './user-eraser';
 import {
   ChallengesEraser,
+  AvatarPrefixEraser,
   PhotoEraser,
   ProfileTombstoneEraser,
   RolesEraser,
@@ -49,12 +50,14 @@ describe('user erasers', () => {
     new RolesEraser(registry, prisma).onModuleInit();
     new ChallengesEraser(registry, prisma).onModuleInit();
     new ProfileTombstoneEraser(registry, prisma).onModuleInit();
+    new AvatarPrefixEraser(registry, storage as never).onModuleInit();
 
     expect(registry.list().map((e) => e.name)).toEqual([
       'profile-photo',
       'role-assignments',
       'email-challenges',
       'profile-tombstone',
+      'avatar-prefix-sweep',
     ]);
   });
 

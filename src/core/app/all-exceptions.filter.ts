@@ -8,6 +8,8 @@ import {
 } from '@nestjs/common';
 import { HttpAdapterHost } from '@nestjs/core';
 
+import { stripQuery } from '@/core/http/safe-url';
+
 export interface ErrorBody {
   statusCode: number;
   code: string;
@@ -43,7 +45,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
 
     if (status >= 500) {
       this.logger.error(
-        `${httpAdapter.getRequestMethod(request)} ${httpAdapter.getRequestUrl(request)} -> ${status}`,
+        `${httpAdapter.getRequestMethod(request)} ${stripQuery(httpAdapter.getRequestUrl(request))} -> ${status}`,
         exception instanceof Error ? exception.stack : String(exception),
       );
     }

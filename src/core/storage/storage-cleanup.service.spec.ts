@@ -1,3 +1,4 @@
+import { JOB_MAX_ATTEMPTS } from '@/core/jobs/claim-jobs';
 import { JobStatus } from '@/generated/prisma/client';
 
 import { StorageCleanupService } from './storage-cleanup.service';
@@ -38,9 +39,9 @@ describe('StorageCleanupService', () => {
   });
 
   it('deletes the object and removes the job on success', async () => {
-    prisma.$queryRawUnsafe.mockResolvedValue([
-      { id: 'j1', storageKey: 'k1', attempts: 1 },
-    ]);
+    prisma.$queryRawUnsafe
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: 'j1', storageKey: 'k1', attempts: 1 }]);
 
     expect(await service.processDue()).toBe(1);
 
@@ -53,17 +54,19 @@ describe('StorageCleanupService', () => {
   it('retries with backoff and finally marks the job FAILED', async () => {
     storage.delete.mockRejectedValue(new Error('s3 down'));
 
-    prisma.$queryRawUnsafe.mockResolvedValueOnce([
-      { id: 'j1', storageKey: 'k1', attempts: 1 },
-    ]);
+    prisma.$queryRawUnsafe
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: 'j1', storageKey: 'k1', attempts: 1 }]);
     await service.processDue();
     expect(prisma.storageCleanupJob.update.mock.calls[0][0].data.status).toBe(
       JobStatus.PENDING,
     );
 
-    prisma.$queryRawUnsafe.mockResolvedValueOnce([
-      { id: 'j1', storageKey: 'k1', attempts: 5 },
-    ]);
+    prisma.$queryRawUnsafe
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        { id: 'j1', storageKey: 'k1', attempts: JOB_MAX_ATTEMPTS },
+      ]);
     await service.processDue();
     expect(prisma.storageCleanupJob.update.mock.calls[1][0].data.status).toBe(
       JobStatus.FAILED,

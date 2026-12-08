@@ -2,6 +2,7 @@ import { Global, Module } from '@nestjs/common';
 
 import { AdminUsersController } from './admin-users.controller';
 import {
+  AvatarPrefixEraser,
   ChallengesEraser,
   PhotoEraser,
   ProfileTombstoneEraser,
@@ -27,6 +28,7 @@ import { UsersService } from './users.service';
     RolesEraser,
     ChallengesEraser,
     ProfileTombstoneEraser,
+    AvatarPrefixEraser,
   ],
   exports: [UsersService, UserErasureRegistry],
 })

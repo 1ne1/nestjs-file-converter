@@ -118,8 +118,9 @@ model RolePermission {
   @@index([permissionId])
 }
 
-// An empty action set on a grant means "every action of the permission".
-// The composite FK guarantees a grant can only list actions its permission has.
+// A grant allows exactly the actions listed here; no rows means nothing is
+// allowed ("all actions" is written out, so new actions are never granted
+// implicitly). The composite FK guarantees a grant can only list actions its permission has.
 model GrantAction {
   grantId          String
   permissionId     String
@@ -208,6 +209,10 @@ model TransformationHistory {
   saveJob         TransformationSaveJob?
   expiresAt       DateTime
   createdAt       DateTime               @default(now())
+  // Purge lease and backoff: see TransformationHistoryCleanupService.
+  purgeLockedUntil DateTime?
+  purgeAttempts Int @default(0)
+  purgeNextAttemptAt DateTime?
 
   @@index([userId, createdAt, id])
   @@index([userId, type, status])

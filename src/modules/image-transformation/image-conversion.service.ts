@@ -13,6 +13,7 @@ import {
   RasterFormat,
   SUPPORTED_DIRECTIONS,
 } from './image-format.types';
+import { SvgRasteriserService } from './svg-rasteriser.service';
 import { assertSvgIsSafe } from './svg-safety';
 
 export interface ConvertImageParams {
@@ -27,7 +28,10 @@ export interface ConvertImageParams {
 
 @Injectable()
 export class ImageConversionService {
-  constructor(private readonly config: ConfigService) {}
+  constructor(
+    private readonly config: ConfigService,
+    private readonly svgRasteriser: SvgRasteriserService,
+  ) {}
 
   async convert(params: ConvertImageParams): Promise<Buffer> {
     const { buffer, extFormat, targetFormat, quality } = params;
@@ -40,15 +44,11 @@ export class ImageConversionService {
       );
     }
 
-    // Validate SVG structure before any bytes reach the rasteriser.
     if (extFormat === 'svg') {
-      assertSvgIsSafe(buffer.toString('utf-8'));
+      return this.convertSvg(params, background);
     }
 
-    // Vector input is scaled to the clamped output size, so only rasters are
-    // held to the output-sized pixel ceiling; SVG keeps sharp's default cap.
-    const limitInputPixels =
-      extFormat === 'svg' ? 268_402_689 : this.getInputPixelLimit();
+    const limitInputPixels = this.getInputPixelLimit();
 
     let metadata: sharp.Metadata;
     try {
@@ -70,10 +70,7 @@ export class ImageConversionService {
       );
     }
 
-    if (
-      contentFormat !== 'svg' &&
-      metadata.width * metadata.height > limitInputPixels
-    ) {
+    if (metadata.width * metadata.height > limitInputPixels) {
       throw new PayloadTooLargeException(
         'Image dimensions exceed the maximum allowed size',
       );
@@ -84,24 +81,12 @@ export class ImageConversionService {
     });
 
     try {
-      if (contentFormat === 'svg') {
-        const { width, height } = this.resolveRasterDimensions(
-          params.width,
-          params.height,
-          metadata,
-        );
-        pipeline = pipeline
-          .resize(width, height, { fit: 'contain', background })
-          .flatten({ background });
-      } else {
-        // Metadata is stripped on output, so bake the EXIF orientation in.
-        pipeline = pipeline.rotate();
-        if (targetFormat === 'jpeg') {
-          pipeline = pipeline.flatten({ background });
-        }
+      // Metadata is stripped on output, so bake the EXIF orientation in.
+      pipeline = pipeline.rotate();
+      if (targetFormat === 'jpeg') {
+        pipeline = pipeline.flatten({ background });
       }
-    } catch (error) {
-      if (error instanceof BadRequestException) throw error;
+    } catch {
       throw new BadRequestException('Invalid conversion parameters');
     }
 
@@ -114,33 +99,46 @@ export class ImageConversionService {
     }
   }
 
-  private resolveRasterDimensions(
-    width: number | undefined,
-    height: number | undefined,
-    metadata: sharp.Metadata,
-  ): { width: number; height: number } {
-    const maxWidth = this.config.get('IMAGE_MAX_RASTER_WIDTH');
-    const maxHeight = this.config.get('IMAGE_MAX_RASTER_HEIGHT');
-
-    if (width !== undefined || height !== undefined) {
-      const resolvedWidth = width ?? Math.min(metadata.width, maxWidth);
-      const resolvedHeight = height ?? Math.min(metadata.height, maxHeight);
-
-      if (resolvedWidth > maxWidth || resolvedHeight > maxHeight) {
-        throw new BadRequestException(
-          `Requested dimensions exceed the maximum of ${maxWidth}x${maxHeight}`,
-        );
-      }
-      return { width: resolvedWidth, height: resolvedHeight };
+  /**
+   * SVG is validated here, then rasterised in a killable child process (see
+   * SvgRasteriserService for why sharp's own timeout is not enough).
+   */
+  private async convertSvg(
+    params: ConvertImageParams,
+    background: string,
+  ): Promise<Buffer> {
+    const { buffer, targetFormat } = params;
+    if (!SUPPORTED_DIRECTIONS.svg.includes(targetFormat)) {
+      throw new BadRequestException(
+        `Unsupported conversion: svg -> ${targetFormat}`,
+      );
     }
 
-    const defaultWidth = this.config.get('IMAGE_DEFAULT_RASTER_WIDTH');
-    const defaultHeight = this.config.get('IMAGE_DEFAULT_RASTER_HEIGHT');
+    const report = assertSvgIsSafe(buffer.toString('utf-8'));
 
-    return {
-      width: Math.min(metadata.width || defaultWidth, maxWidth),
-      height: Math.min(metadata.height || defaultHeight, maxHeight),
-    };
+    const maxWidth = this.config.get('IMAGE_MAX_RASTER_WIDTH');
+    const maxHeight = this.config.get('IMAGE_MAX_RASTER_HEIGHT');
+    const { width, height } = report.declaredSize;
+    if ((width ?? 0) > maxWidth || (height ?? 0) > maxHeight) {
+      throw new BadRequestException(
+        `SVG dimensions exceed the maximum of ${maxWidth}x${maxHeight}`,
+      );
+    }
+
+    return this.svgRasteriser.render({
+      svg: buffer,
+      embeddedImages: report.embeddedImages,
+      targetFormat,
+      quality: params.quality,
+      width: params.width,
+      height: params.height,
+      background,
+      maxWidth,
+      maxHeight,
+      defaultWidth: this.config.get('IMAGE_DEFAULT_RASTER_WIDTH'),
+      defaultHeight: this.config.get('IMAGE_DEFAULT_RASTER_HEIGHT'),
+      timeoutSeconds: this.config.get('CONVERT_TIMEOUT_SECONDS'),
+    });
   }
 
   /** Decoded-pixel ceiling: the largest raster we are willing to produce. */

@@ -15,6 +15,9 @@ import { resourceFromAttributes } from '@opentelemetry/resources';
 import { PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
 import { NodeSDK } from '@opentelemetry/sdk-node';
 
+import { httpInstrumentationOptions } from './redact-span';
+import { registerTelemetry } from './telemetry-shutdown';
+
 let sdk: NodeSDK | undefined;
 
 if (process.env.OTEL_ENABLED === 'true') {
@@ -33,10 +36,7 @@ if (process.env.OTEL_ENABLED === 'true') {
       }),
     ],
     instrumentations: [
-      new HttpInstrumentation({
-        // Health probes would otherwise dominate trace volume.
-        ignoreIncomingRequestHook: (req) => req.url === '/health',
-      }),
+      new HttpInstrumentation(httpInstrumentationOptions),
       new FastifyInstrumentation(),
       new PgInstrumentation(),
       new AwsInstrumentation(),
@@ -44,11 +44,11 @@ if (process.env.OTEL_ENABLED === 'true') {
   });
   sdk.start();
 
-  const shutdown = () => {
-    void sdk?.shutdown().catch(() => undefined);
-  };
-  process.once('SIGTERM', shutdown);
-  process.once('SIGINT', shutdown);
+  // No signal handlers here: a process.once('SIGTERM') of our own removes
+  // Node's default exit and, with nothing else listening, the process kept
+  // serving until SIGKILL. Shutdown goes through Nest's shutdown hooks (see
+  // TelemetryShutdown), which flush the SDK and then let the process exit.
+  registerTelemetry(sdk);
 }
 
 export const telemetryEnabled = sdk !== undefined;

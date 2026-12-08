@@ -113,22 +113,40 @@ export class TransformationHistoryService {
         }
       }
 
-      await this.prisma.transformationHistory.create({
-        data: {
-          userId: params.userId,
-          type: params.type,
-          sourceFormat: params.sourceFormat,
-          targetFormat: params.targetFormat,
-          status: params.status,
-          fileSize: params.fileSize,
-          durationMs: params.durationMs,
-          errorCode: params.errorCode,
-          fileId,
-          fileContentType,
-          saveState,
-          saveJob: save,
-          expiresAt,
-        },
+      await this.prisma.$transaction(async (tx) => {
+        // A request that passed the auth guard just before the account started
+        // being erased must not add rows after the eraser has swept them. The
+        // share lock orders this insert against the status change: either the
+        // deletion starts first and we see it here, or it waits for this
+        // commit and the eraser (which runs after it) finds the row.
+        const owner = await tx.$queryRaw<{ status: string }[]>`
+          SELECT "status"::text AS "status" FROM "User"
+          WHERE "id" = ${params.userId} FOR SHARE`;
+        if (
+          owner.length === 0 ||
+          owner[0].status === 'DELETING' ||
+          owner[0].status === 'DELETED'
+        ) {
+          return;
+        }
+
+        await tx.transformationHistory.create({
+          data: {
+            userId: params.userId,
+            type: params.type,
+            sourceFormat: params.sourceFormat,
+            targetFormat: params.targetFormat,
+            status: params.status,
+            fileSize: params.fileSize,
+            durationMs: params.durationMs,
+            errorCode: params.errorCode,
+            fileId,
+            fileContentType,
+            saveState,
+            saveJob: save,
+            expiresAt,
+          },
+        });
       });
     } catch (error) {
       this.logger.error(

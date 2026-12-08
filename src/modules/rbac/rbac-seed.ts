@@ -1,7 +1,8 @@
 import * as argon2 from 'argon2';
 
-import { PrismaClient, UserStatus } from '@/generated/prisma/client';
+import { Prisma, PrismaClient, UserStatus } from '@/generated/prisma/client';
 
+import { ADMIN_LOCK_KEY, ADMIN_TX_OPTIONS } from './admin-invariant.service';
 import {
   ADMIN_ROLE,
   DEFAULT_ROLE_GRANTS,
@@ -18,7 +19,8 @@ export interface SeedOptions {
 export interface SeedSummary {
   policyChanged: boolean;
   backfilledUsers: number;
-  bootstrapAdmin: 'created' | 'promoted' | 'unchanged' | 'skipped';
+  /** 'refused': the account exists but is not ACTIVE, so it was not promoted. */
+  bootstrapAdmin: 'created' | 'promoted' | 'unchanged' | 'skipped' | 'refused';
 }
 
 type Db = Pick<
@@ -33,6 +35,50 @@ type Db = Pick<
   | 'userRole'
 >;
 
+export interface LegacyPermission {
+  name: string;
+  roles: string[];
+}
+
+/** Thrown when permissions that predate the `resource@action` catalog remain. */
+export class UnmappedLegacyPermissionsError extends Error {
+  constructor(readonly legacy: LegacyPermission[]) {
+    super(
+      `Refusing to seed: ${legacy.length} legacy permission(s) are not mapped to the catalog and are inert: ` +
+        legacy
+          .map(
+            (p) =>
+              `${p.name}${p.roles.length ? ` (granted to: ${p.roles.join(', ')})` : ''}`,
+          )
+          .join('; ') +
+        '. Map them to a catalog resource@action grant or delete them, then re-run the seed.',
+    );
+    this.name = 'UnmappedLegacyPermissionsError';
+  }
+}
+
+const RESOURCE_NAME = /^[a-z][a-z0-9_]{0,63}$/;
+
+/**
+ * Permission names must be catalog-style resource identifiers. Anything else
+ * (e.g. `users.read`, `rbac.demo`) is a legacy name the guards never honour;
+ * `20261208100000_rbac_map_legacy_permissions` rewrites the known ones.
+ */
+export async function findUnmappedLegacyPermissions(
+  tx: Pick<Db, 'permission'>,
+): Promise<LegacyPermission[]> {
+  const permissions = await tx.permission.findMany({
+    include: { roles: { include: { role: true } } },
+  });
+  return permissions
+    .filter((permission) => !RESOURCE_NAME.test(permission.name))
+    .map((permission) => ({
+      name: permission.name,
+      roles: permission.roles.map((grant) => grant.role.name).sort(),
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
 /**
  * Idempotent: creates the permission catalog, the default roles and their
  * grants, gives every role-less active user the default role and (optionally)
@@ -43,7 +89,35 @@ export async function seedRbac(
   prisma: PrismaClient,
   options: SeedOptions = {},
 ): Promise<SeedSummary> {
+  // The advisory lock already serialises concurrent runs and the application's
+  // admin-removing operations; a P2002 can still surface when two runs both
+  // miss a row before either took the lock, and retrying sees the winner's row.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await runSeed(prisma, options);
+    } catch (error) {
+      const raced =
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002';
+      if (!raced || attempt >= 3) throw error;
+    }
+  }
+}
+
+async function runSeed(
+  prisma: PrismaClient,
+  options: SeedOptions,
+): Promise<SeedSummary> {
   return prisma.$transaction(async (tx) => {
+    // Same lock as AdminInvariantService: the seed can add an administrator,
+    // and must not interleave with an operation counting them.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${ADMIN_LOCK_KEY})`;
+
+    const legacy = await findUnmappedLegacyPermissions(tx);
+    if (legacy.length > 0) {
+      throw new UnmappedLegacyPermissionsError(legacy);
+    }
+
     const policyChanged = await seedPolicy(tx);
     if (policyChanged) {
       await tx.rbacPolicyState.upsert({
@@ -57,7 +131,7 @@ export async function seedRbac(
     const bootstrapAdmin = await bootstrapAdminUser(tx, options);
 
     return { policyChanged, backfilledUsers, bootstrapAdmin };
-  });
+  }, ADMIN_TX_OPTIONS);
 }
 
 async function seedPolicy(tx: Db): Promise<boolean> {
@@ -102,9 +176,6 @@ async function seedPolicy(tx: Db): Promise<boolean> {
 
     for (const [resource, wanted] of wantedByResource) {
       const permissionId = permissionIds.get(resource)!;
-      const allActions = catalog.get(resource) ?? [];
-      const grantsEverything = wanted.length === allActions.length;
-
       const existingGrant = await tx.rolePermission.findUnique({
         where: { roleId_permissionId: { roleId: role.id, permissionId } },
         include: { actions: true },
@@ -114,21 +185,16 @@ async function seedPolicy(tx: Db): Promise<boolean> {
         const grant = await tx.rolePermission.create({
           data: { roleId: role.id, permissionId },
         });
-        if (!grantsEverything) {
-          await tx.grantAction.createMany({
-            data: wanted.map((action) => ({
-              grantId: grant.id,
-              permissionId,
-              action,
-            })),
-          });
-        }
+        await tx.grantAction.createMany({
+          data: wanted.map((action) => ({
+            grantId: grant.id,
+            permissionId,
+            action,
+          })),
+        });
         changed = true;
         continue;
       }
-
-      // An empty action set already means "everything"; only widen explicit sets.
-      if (existingGrant.actions.length === 0) continue;
 
       const have = new Set(existingGrant.actions.map((a) => a.action));
       const missing = wanted.filter((action) => !have.has(action));
@@ -182,6 +248,9 @@ async function bootstrapAdminUser(
       where: { userId_roleId: { userId: existing.id, roleId: adminRole.id } },
     });
     if (has) return 'unchanged';
+    // Promoting a blocked or erased account would hand administration to
+    // someone the operator already shut out (and a DELETED row is a tombstone).
+    if (existing.status !== UserStatus.ACTIVE) return 'refused';
     await tx.userRole.create({
       data: { userId: existing.id, roleId: adminRole.id },
     });
