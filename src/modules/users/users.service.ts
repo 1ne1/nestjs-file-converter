@@ -168,11 +168,16 @@ export class UsersService {
       userId,
     });
 
-    await this.mail.sendMail({
-      to: newEmail,
-      subject: 'Confirm your new email address',
-      text: `Your confirmation code is ${secret}. It expires in 10 minutes.`,
-    });
+    try {
+      await this.mail.sendMail({
+        to: newEmail,
+        subject: 'Confirm your new email address',
+        text: `Your confirmation code is ${secret}. It expires in 10 minutes.`,
+      });
+    } catch (error) {
+      await this.challenges.discard(challengeId).catch(() => undefined);
+      throw error;
+    }
 
     return { challengeId };
   }
@@ -205,11 +210,16 @@ export class UsersService {
       userId,
     });
 
-    await this.mail.sendMail({
-      to: email,
-      subject: 'Confirm account deletion',
-      text: `Your account deletion confirmation code is ${secret}. It expires in 10 minutes. If you did not request this, ignore this email.`,
-    });
+    try {
+      await this.mail.sendMail({
+        to: email,
+        subject: 'Confirm account deletion',
+        text: `Your account deletion confirmation code is ${secret}. It expires in 10 minutes. If you did not request this, ignore this email.`,
+      });
+    } catch (error) {
+      await this.challenges.discard(challengeId).catch(() => undefined);
+      throw error;
+    }
 
     return { challengeId };
   }

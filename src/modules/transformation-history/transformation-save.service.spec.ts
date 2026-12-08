@@ -145,4 +145,65 @@ describe('TransformationSaveService', () => {
     claimJobs.mockRejectedValue(new Error('db down'));
     await expect(service.tick()).resolves.toBeUndefined();
   });
+
+  describe('tick draining', () => {
+    it('keeps claiming while batches come back full, then stops', async () => {
+      const spy = jest
+        .spyOn(service, 'processDue')
+        .mockResolvedValueOnce(10)
+        .mockResolvedValueOnce(10)
+        .mockResolvedValueOnce(3);
+
+      await service.tick();
+
+      expect(spy).toHaveBeenCalledTimes(3);
+      expect(spy).toHaveBeenCalledWith(10);
+    });
+
+    it('does not start an overlapping tick while one is still running', async () => {
+      let finish!: () => void;
+      const spy = jest
+        .spyOn(service, 'processDue')
+        .mockImplementation(
+          () => new Promise<number>((resolve) => (finish = () => resolve(0))),
+        );
+
+      const first = service.tick();
+      await service.tick(); // returns immediately
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      finish();
+      await first;
+      spy.mockResolvedValue(0);
+      await service.tick();
+      expect(spy).toHaveBeenCalledTimes(2);
+    });
+
+    it('uploads several jobs at once, bounded by the lane count', async () => {
+      claimJobs.mockResolvedValue(
+        Array.from({ length: 12 }, (_, i) => ({
+          id: `j${i}`,
+          historyId: `h${i}`,
+          storageKey: `k${i}`,
+          contentType: 'text/plain',
+          payload: new Uint8Array(1),
+          attempts: 1,
+        })),
+      );
+      let inFlight = 0;
+      let peak = 0;
+      storage.upload.mockImplementation(async () => {
+        inFlight++;
+        peak = Math.max(peak, inFlight);
+        await new Promise((r) => setTimeout(r, 5));
+        inFlight--;
+      });
+
+      await service.processDue(12);
+
+      expect(storage.upload).toHaveBeenCalledTimes(12);
+      expect(peak).toBeGreaterThan(1);
+      expect(peak).toBeLessThanOrEqual(5);
+    });
+  });
 });

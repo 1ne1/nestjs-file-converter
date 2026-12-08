@@ -17,6 +17,7 @@
     "test:watch": "jest --watch",
     "test:cov": "jest --coverage",
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
+    "load": "node test/load/load.cjs",
     "test:e2e": "npm run build && node --test --test-concurrency=1 \"test/e2e/*.e2e.test.cjs\"",
     "prisma:generate": "prisma generate",
     "migrate:dev": "prisma migrate dev",

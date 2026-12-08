@@ -162,7 +162,7 @@ export class TransformationController {
       status: 'success',
       durationMs: Date.now() - startedAt,
     });
-    await this.history.record({
+    const recorded = await this.history.record({
       userId: req.user.id,
       type: TransformationType.FILE,
       sourceFormat,
@@ -178,6 +178,11 @@ export class TransformationController {
           }
         : undefined,
     });
+
+    if (save && !recorded) {
+      // The conversion succeeded but its saved copy could not be queued.
+      res.header('X-Save-Accepted', 'false');
+    }
 
     res.header('Content-Type', CONTENT_TYPES[targetFormat]);
     res.header(

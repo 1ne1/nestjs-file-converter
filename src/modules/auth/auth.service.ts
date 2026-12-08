@@ -247,6 +247,23 @@ export class AuthService {
     otpText: (code: string) => string;
     linkPath: string;
   }): Promise<void> {
+    try {
+      await this.deliverChallengeEmail(params);
+    } catch (error) {
+      await this.challenges.discard(params.challengeId).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async deliverChallengeEmail(params: {
+    to: string;
+    method: ChallengeMethod;
+    challengeId: string;
+    secret: string;
+    subject: string;
+    otpText: (code: string) => string;
+    linkPath: string;
+  }): Promise<void> {
     if (params.method === ChallengeMethod.OTP) {
       await this.mail.sendMail({
         to: params.to,

@@ -32,14 +32,35 @@ export class TransformationSaveService {
     private readonly storage: StorageService,
   ) {}
 
+  /** Jobs claimed per round; each holds its payload in memory. */
+  private static readonly BATCH = 10;
+  /** Uploads in flight at once within a round. */
+  private static readonly UPLOAD_CONCURRENCY = 5;
+  /** Keep draining within one tick, but stop before the next tick starts. */
+  private static readonly TICK_BUDGET_MS = 4_000;
+
+  private ticking = false;
+
   @Interval(5_000)
   async tick(): Promise<void> {
+    // A slow store must not stack overlapping ticks on top of each other.
+    if (this.ticking) return;
+    this.ticking = true;
     try {
-      await this.processDue();
+      const deadline = Date.now() + TransformationSaveService.TICK_BUDGET_MS;
+      let claimed: number;
+      do {
+        claimed = await this.processDue(TransformationSaveService.BATCH);
+      } while (
+        claimed === TransformationSaveService.BATCH &&
+        Date.now() < deadline
+      );
     } catch (error) {
       this.logger.error(
         `Save outbox tick failed: ${error instanceof Error ? error.message : String(error)}`,
       );
+    } finally {
+      this.ticking = false;
     }
   }
 
@@ -57,29 +78,47 @@ export class TransformationSaveService {
       },
     );
 
-    for (const job of jobs) {
-      try {
-        await this.storage.upload(
-          job.storageKey,
-          Buffer.from(job.payload),
-          job.contentType,
-        );
-        const { count } = await this.prisma.transformationHistory.updateMany({
-          where: { id: job.historyId },
-          data: { saveState: SaveState.SAVED },
-        });
-        if (count === 0) {
-          // The row vanished (user erased / expired) while uploading.
-          await this.storage.delete(job.storageKey);
-        }
-        await this.prisma.transformationSaveJob.deleteMany({
-          where: { id: job.id },
-        });
-      } catch (error) {
-        await this.handleFailure(job, error);
+    let next = 0;
+    const lane = async (): Promise<void> => {
+      while (next < jobs.length) {
+        await this.processOne(jobs[next++]);
       }
-    }
+    };
+    await Promise.all(
+      Array.from(
+        {
+          length: Math.min(
+            TransformationSaveService.UPLOAD_CONCURRENCY,
+            jobs.length,
+          ),
+        },
+        lane,
+      ),
+    );
     return jobs.length;
+  }
+
+  private async processOne(job: ClaimedSaveJob): Promise<void> {
+    try {
+      await this.storage.upload(
+        job.storageKey,
+        Buffer.from(job.payload),
+        job.contentType,
+      );
+      const { count } = await this.prisma.transformationHistory.updateMany({
+        where: { id: job.historyId },
+        data: { saveState: SaveState.SAVED },
+      });
+      if (count === 0) {
+        // The row vanished (user erased / expired) while uploading.
+        await this.storage.delete(job.storageKey);
+      }
+      await this.prisma.transformationSaveJob.deleteMany({
+        where: { id: job.id },
+      });
+    } catch (error) {
+      await this.handleFailure(job, error);
+    }
   }
 
   /**

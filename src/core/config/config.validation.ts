@@ -63,6 +63,9 @@ export const configSchema = z
     STORAGE_ACCESS_KEY_ID: z.string().min(1),
     STORAGE_SECRET_ACCESS_KEY: z.string().min(1),
     STORAGE_FORCE_PATH_STYLE: booleanEnv(true),
+    // Without these a stalled store hangs a request or a worker forever.
+    STORAGE_REQUEST_TIMEOUT_MS: numberEnv(30_000),
+    STORAGE_CONNECT_TIMEOUT_MS: numberEnv(5_000),
 
     JWT_ACCESS_SECRET: z.string().min(32),
     JWT_REFRESH_SECRET: z.string().min(32),
@@ -83,6 +86,8 @@ export const configSchema = z
     SMTP_USER: z.string().optional(),
     SMTP_PASSWORD: z.string().optional(),
     SMTP_FROM: z.email(),
+    // Covers connect, greeting and each socket silence (nodemailer defaults are 2-10 minutes).
+    SMTP_TIMEOUT_MS: numberEnv(10_000),
 
     APP_BASE_URL: z.url(),
     REGISTRATION_EMAIL_CONFIRMATION_ENABLED: booleanEnv(false),
@@ -102,6 +107,8 @@ export const configSchema = z
     // 0 = auto (min(4, cpus - 1), at least 1)
     CONVERT_POOL_SIZE: numberEnv(0, 0),
     CONVERT_QUEUE_LIMIT: numberEnv(32),
+    // Raster (PNG/JPEG) conversions running at once; each holds a decoded image.
+    IMAGE_CONVERT_CONCURRENCY: numberEnv(4),
     CONVERT_WORKER_MAX_MEMORY_MB: numberEnv(256),
     CONVERT_MAX_SIZE_CSV_BYTES: numberEnv(5 * 1024 * 1024),
     CONVERT_MAX_SIZE_JSON_BYTES: numberEnv(5 * 1024 * 1024),

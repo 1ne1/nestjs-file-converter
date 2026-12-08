@@ -1,6 +1,6 @@
 import { BadRequestException, HttpException } from '@nestjs/common';
 
-import { AllExceptionsFilter } from './all-exceptions.filter';
+import { AllExceptionsFilter, loggableDetail } from './all-exceptions.filter';
 
 function makeHost() {
   const request = {};
@@ -176,5 +176,34 @@ describe('AllExceptionsFilter 5xx logging', () => {
     const [message] = errorSpy.mock.calls[0];
     expect(message).toBe('GET /auth/login/confirm -> 500');
     expect(String(message)).not.toContain('SECRET');
+  });
+
+  it('logs only the class and code of Prisma errors (their messages embed query arguments)', () => {
+    const httpAdapter = {
+      getRequestMethod: jest.fn().mockReturnValue('POST'),
+      getRequestUrl: jest.fn().mockReturnValue('/auth/register'),
+      reply: jest.fn(),
+    };
+    const filter = new AllExceptionsFilter({ httpAdapter } as any);
+    const errorSpy = jest
+      .spyOn((filter as any).logger, 'error')
+      .mockImplementation(() => undefined);
+    const prismaError = Object.assign(
+      new Error(
+        'Invalid invocation: email: "victim@example.com" hash: $argon2id',
+      ),
+      { name: 'PrismaClientValidationError' },
+    );
+
+    filter.catch(prismaError, makeHost());
+
+    const detail = String(errorSpy.mock.calls[0][1]);
+    expect(detail).toBe('PrismaClientValidationError');
+    expect(detail).not.toContain('victim');
+  });
+
+  it('still logs the stack of ordinary errors', () => {
+    expect(loggableDetail(new Error('boom'))).toContain('boom');
+    expect(loggableDetail('text')).toBe('text');
   });
 });

@@ -68,7 +68,7 @@ describe('ImageTransformationController', () => {
       convert: jest.fn().mockResolvedValue(Buffer.from('jpeg-output')),
       getSizeLimit: jest.fn().mockReturnValue(1024 * 1024),
     };
-    history = { record: jest.fn().mockResolvedValue(undefined) };
+    history = { record: jest.fn().mockResolvedValue(true) };
     rbac = { hasPermission: jest.fn().mockResolvedValue(true) };
 
     controller = new ImageTransformationController(
@@ -94,6 +94,30 @@ describe('ImageTransformationController', () => {
       await expect(
         controller.convert(req as never, res as never),
       ).rejects.toBeInstanceOf(BadRequestException);
+    });
+
+    it('tells the client when a requested save could not be queued', async () => {
+      history.record.mockResolvedValue(false);
+      const withSave = buildRequest({
+        fields: {
+          targetFormat: multipartField('jpeg'),
+          save: multipartField('true'),
+        },
+      });
+      const res = buildReply();
+
+      await controller.convert(withSave as never, res as never);
+
+      expect(res.header).toHaveBeenCalledWith('X-Save-Accepted', 'false');
+    });
+
+    it('sends no X-Save-Accepted header when saving was not requested or worked', async () => {
+      const res = buildReply();
+      await controller.convert(buildRequest() as never, res as never);
+      expect(res.header).not.toHaveBeenCalledWith(
+        'X-Save-Accepted',
+        expect.anything(),
+      );
     });
 
     it('maps FST_REQ_FILE_TOO_LARGE to PayloadTooLargeException', async () => {

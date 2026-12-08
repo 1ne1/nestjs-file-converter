@@ -23,6 +23,13 @@ export class StorageService implements OnModuleInit {
       endpoint: config.get('STORAGE_ENDPOINT'),
       region: config.get('STORAGE_REGION'),
       forcePathStyle: config.get('STORAGE_FORCE_PATH_STYLE'),
+      requestHandler: {
+        connectionTimeout: config.get('STORAGE_CONNECT_TIMEOUT_MS'),
+        requestTimeout: config.get('STORAGE_REQUEST_TIMEOUT_MS'),
+        // requestTimeout only logs a warning unless this is set.
+        throwOnRequestTimeout: true,
+        socketTimeout: config.get('STORAGE_REQUEST_TIMEOUT_MS'),
+      },
       credentials: {
         accessKeyId: config.get('STORAGE_ACCESS_KEY_ID'),
         secretAccessKey: config.get('STORAGE_SECRET_ACCESS_KEY'),

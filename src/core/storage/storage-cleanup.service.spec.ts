@@ -78,4 +78,59 @@ describe('StorageCleanupService', () => {
     prisma.$queryRawUnsafe.mockRejectedValue(new Error('db'));
     await expect(service.tick()).resolves.toBeUndefined();
   });
+
+  describe('tick draining', () => {
+    it('keeps claiming while batches come back full, then stops', async () => {
+      const spy = jest
+        .spyOn(service, 'processDue')
+        .mockResolvedValueOnce(50)
+        .mockResolvedValueOnce(50)
+        .mockResolvedValueOnce(7);
+
+      await service.tick();
+
+      expect(spy).toHaveBeenCalledTimes(3);
+      expect(spy).toHaveBeenCalledWith(50);
+    });
+
+    it('does not start an overlapping tick while one is still running', async () => {
+      let finish!: () => void;
+      const spy = jest
+        .spyOn(service, 'processDue')
+        .mockImplementation(
+          () => new Promise<number>((resolve) => (finish = () => resolve(0))),
+        );
+
+      const first = service.tick();
+      await service.tick();
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      finish();
+      await first;
+    });
+
+    it('deletes several objects at once, bounded by the lane count', async () => {
+      prisma.$queryRawUnsafe.mockResolvedValueOnce([]).mockResolvedValueOnce(
+        Array.from({ length: 25 }, (_, i) => ({
+          id: `j${i}`,
+          storageKey: `k${i}`,
+          attempts: 1,
+        })),
+      );
+      let inFlight = 0;
+      let peak = 0;
+      storage.delete.mockImplementation(async () => {
+        inFlight++;
+        peak = Math.max(peak, inFlight);
+        await new Promise((r) => setTimeout(r, 5));
+        inFlight--;
+      });
+
+      await service.processDue(25);
+
+      expect(storage.delete).toHaveBeenCalledTimes(25);
+      expect(peak).toBeGreaterThan(1);
+      expect(peak).toBeLessThanOrEqual(10);
+    });
+  });
 });

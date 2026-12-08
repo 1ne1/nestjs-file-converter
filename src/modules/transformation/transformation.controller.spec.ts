@@ -71,7 +71,7 @@ describe('TransformationController', () => {
       convert: jest.fn().mockResolvedValue(Buffer.from('json-output')),
     };
     config = { get: jest.fn().mockReturnValue(1024 * 1024) };
-    history = { record: jest.fn().mockResolvedValue(undefined) };
+    history = { record: jest.fn().mockResolvedValue(true) };
     rbac = { hasPermission: jest.fn().mockResolvedValue(true) };
 
     controller = new TransformationController(
@@ -183,6 +183,30 @@ describe('TransformationController', () => {
             extension: 'json',
           },
         }),
+      );
+    });
+
+    it('tells the client when a requested save could not be queued', async () => {
+      history.record.mockResolvedValue(false);
+      const withSave = buildRequest({
+        fields: {
+          targetFormat: multipartField('json'),
+          save: multipartField('true'),
+        },
+      });
+      const res = buildReply();
+
+      await controller.convert(withSave as never, res as never);
+
+      expect(res.header).toHaveBeenCalledWith('X-Save-Accepted', 'false');
+    });
+
+    it('sends no X-Save-Accepted header when saving was not requested or worked', async () => {
+      const res = buildReply();
+      await controller.convert(buildRequest() as never, res as never);
+      expect(res.header).not.toHaveBeenCalledWith(
+        'X-Save-Accepted',
+        expect.anything(),
       );
     });
 

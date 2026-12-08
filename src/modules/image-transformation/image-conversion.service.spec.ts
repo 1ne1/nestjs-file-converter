@@ -274,4 +274,52 @@ describe('ImageConversionService', () => {
       message: expect.stringContaining('Unsupported conversion'),
     });
   });
+
+  describe('raster concurrency', () => {
+    it('answers 503 conversion_busy instead of piling up when the gate and queue are full', async () => {
+      configValues.IMAGE_CONVERT_CONCURRENCY = 1;
+      configValues.CONVERT_QUEUE_LIMIT = 0;
+      service = new ImageConversionService(config, {
+        render: renderSvg,
+      } as unknown as SvgRasteriserService);
+      const input = await redPng();
+
+      const first = service.convert({
+        buffer: input,
+        extFormat: 'png',
+        targetFormat: 'jpeg',
+      } as never);
+      await expect(
+        service.convert({
+          buffer: input,
+          extFormat: 'png',
+          targetFormat: 'jpeg',
+        } as never),
+      ).rejects.toMatchObject({ status: 503 });
+      await expect(first).resolves.toBeInstanceOf(Buffer);
+    });
+
+    it('releases the slot after a failure, so later requests still run', async () => {
+      configValues.IMAGE_CONVERT_CONCURRENCY = 1;
+      configValues.CONVERT_QUEUE_LIMIT = 0;
+      service = new ImageConversionService(config, {
+        render: renderSvg,
+      } as unknown as SvgRasteriserService);
+
+      await expect(
+        service.convert({
+          buffer: Buffer.from('not an image'),
+          extFormat: 'png',
+          targetFormat: 'jpeg',
+        } as never),
+      ).rejects.toThrow();
+      await expect(
+        service.convert({
+          buffer: await redPng(),
+          extFormat: 'png',
+          targetFormat: 'jpeg',
+        } as never),
+      ).resolves.toBeInstanceOf(Buffer);
+    });
+  });
 });

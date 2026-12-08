@@ -160,4 +160,31 @@ describe('save outbox (real Postgres + MinIO)', () => {
     }
     assert.ok(!(await storage.list(key)).includes(key), 'object was deleted');
   });
+
+  it('one scheduler tick drains a backlog far larger than a single batch', async () => {
+    const { c, id } = await registerUser(ctx.fastify, 'backlog');
+    for (let i = 0; i < 35; i += 1) {
+      const m = multipart('a.csv', 'a,b\n1,2\n', {
+        targetFormat: 'json',
+        save: 'true',
+      });
+      const res = await c.post('/api/convert', {
+        body: m.body,
+        headers: m.headers,
+      });
+      assert.equal(res.status, 201);
+    }
+    // Park jobs of other tests' users so only this backlog is due.
+    await prisma.transformationSaveJob.updateMany({
+      where: { history: { userId: { not: id } }, status: 'PENDING' },
+      data: { nextAttemptAt: new Date(Date.now() + 3_600_000) },
+    });
+    await saver.tick();
+    assert.equal(
+      await prisma.transformationHistory.count({
+        where: { userId: id, saveState: 'SAVED' },
+      }),
+      35,
+    );
+  });
 });

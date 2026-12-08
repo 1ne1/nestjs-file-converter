@@ -7,6 +7,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 
+import { loggableDetail } from '@/core/app/all-exceptions.filter';
 import { PrismaService } from '@/core/database/prisma.service';
 import { ConfigService } from '@/core/config/config.service';
 import { SignedCursorService } from '@/core/pagination/signed-cursor.service';
@@ -77,7 +78,12 @@ export class TransformationHistoryService {
     private readonly cursors: SignedCursorService,
   ) {}
 
-  async record(params: RecordTransformationParams): Promise<void> {
+  /**
+   * Best-effort: a failure never fails the conversion. Returns false when the
+   * row (and, for save=true, the queued result) could not be written, so the
+   * caller can tell the client the save was not accepted.
+   */
+  async record(params: RecordTransformationParams): Promise<boolean> {
     try {
       const retentionDays = this.config.get('HISTORY_RETENTION_DAYS');
       const expiresAt = new Date(
@@ -148,10 +154,12 @@ export class TransformationHistoryService {
           },
         });
       });
+      return true;
     } catch (error) {
       this.logger.error(
-        `Failed to record transformation history: ${String(error)}`,
+        `Failed to record transformation history: ${loggableDetail(error)}`,
       );
+      return false;
     }
   }
 

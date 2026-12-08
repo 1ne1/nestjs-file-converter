@@ -82,6 +82,16 @@ export class ChallengeService {
   }
 
   /**
+   * Forgets an unconsumed challenge whose code never reached the user (the
+   * mail failed), so retrying is not held up by the resend cooldown.
+   */
+  async discard(challengeId: string): Promise<void> {
+    await this.prisma.emailChallenge.deleteMany({
+      where: { id: challengeId, consumedAt: null },
+    });
+  }
+
+  /**
    * Checks the secret and counts the attempt, but does not consume the
    * challenge. The attempt is committed on its own so a caller that later
    * rolls back a surrounding transaction cannot reset the brute-force budget.

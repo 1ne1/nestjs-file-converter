@@ -146,12 +146,34 @@ describe('TransformationHistoryService', () => {
       expect(prisma.transformationHistory.create).not.toHaveBeenCalled();
     });
 
-    it('swallows a Prisma failure without throwing', async () => {
+    it('reports success with true', async () => {
+      await expect(service.record(baseParams)).resolves.toBe(true);
+    });
+
+    it('swallows a Prisma failure without throwing and reports false, without logging its arguments', async () => {
+      const log = jest
+        .spyOn((service as any).logger, 'error')
+        .mockImplementation(() => undefined);
+      const err = Object.assign(
+        new Error('args: victim@example.com $argon2id'),
+        {
+          name: 'PrismaClientKnownRequestError',
+          code: 'P2002',
+        },
+      );
+      prisma.transformationHistory.create.mockRejectedValue(err);
+
+      await expect(service.record(baseParams)).resolves.toBe(false);
+      expect(String(log.mock.calls[0][0])).toContain('P2002');
+      expect(String(log.mock.calls[0][0])).not.toContain('victim');
+    });
+
+    it('swallows a generic failure without throwing', async () => {
       prisma.transformationHistory.create.mockRejectedValue(
         new Error('db down'),
       );
 
-      await expect(service.record(baseParams)).resolves.toBeUndefined();
+      await expect(service.record(baseParams)).resolves.toBe(false);
     });
 
     it('computes expiresAt from the configured retention days', async () => {

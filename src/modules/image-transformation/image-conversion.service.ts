@@ -7,6 +7,7 @@ import {
 import sharp from 'sharp';
 
 import { ConfigService } from '@/core/config/config.service';
+import { ConcurrencyGate } from '@/core/jobs/concurrency-gate';
 
 import {
   ImageFormat,
@@ -28,13 +29,21 @@ export interface ConvertImageParams {
 
 @Injectable()
 export class ImageConversionService {
+  /** Decoded rasters are large; bound how many are in memory at once. */
+  private readonly rasterGate: ConcurrencyGate;
+
   constructor(
     private readonly config: ConfigService,
     private readonly svgRasteriser: SvgRasteriserService,
-  ) {}
+  ) {
+    this.rasterGate = new ConcurrencyGate(
+      config.get('IMAGE_CONVERT_CONCURRENCY') ?? 4,
+      config.get('CONVERT_QUEUE_LIMIT') ?? 32,
+    );
+  }
 
   async convert(params: ConvertImageParams): Promise<Buffer> {
-    const { buffer, extFormat, targetFormat, quality } = params;
+    const { buffer, extFormat } = params;
     const background = params.background ?? '#ffffff';
 
     const sizeLimit = this.getSizeLimit(extFormat);
@@ -48,6 +57,20 @@ export class ImageConversionService {
       return this.convertSvg(params, background);
     }
 
+    // Queue time is spent here, before the conversion timeout starts.
+    await this.rasterGate.acquire();
+    try {
+      return await this.convertRaster(params, background);
+    } finally {
+      this.rasterGate.release();
+    }
+  }
+
+  private async convertRaster(
+    params: ConvertImageParams,
+    background: string,
+  ): Promise<Buffer> {
+    const { buffer, extFormat, targetFormat, quality } = params;
     const limitInputPixels = this.getInputPixelLimit();
 
     let metadata: sharp.Metadata;

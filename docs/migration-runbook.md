@@ -112,17 +112,15 @@ Never edit a migration that has been applied anywhere; add a new one.
 - Disk: GIN trigram indexes on `email` and `displayName` need free space of
   roughly the size of the columns' data.
 
-## Renaming a column without downtime (expand / contract)
+## Rolling deploy (no application downtime): expand / backfill / contract
 
-`RENAME COLUMN` is instant but breaks the previous application version the
-moment it runs. For a rolling deploy split it into three releases:
+`20261207120000` renames `User.name` -> `displayName` and `photo` -> `photoKey`. A plain `RENAME COLUMN` breaks the previous application version the instant it runs. The ready-made, tested alternative is in `docs/rolling-migration/`:
 
-1. **Expand:** add the new column (nullable), write both columns in the app,
-   backfill old rows in batches (`WHERE "new" IS NULL LIMIT n`).
-2. **Switch:** read from the new column; keep writing both.
-3. **Contract:** after every instance runs release 2, drop the old column in a
-   later migration.
+1. **`1-expand.sql`** (additive, no table rewrite): adds `displayName`/`photoKey`, the job tables and their foreign keys (`NOT VALID`), and a trigger that keeps `name` and `displayName` in step in both directions. Deploy the new application version now; old and new instances run side by side.
+2. **`2-backfill-and-indexes.sql`**: batched backfill (repeat the `UPDATE` until it reports 0 rows), `VALIDATE CONSTRAINT`, then every index with `CREATE INDEX CONCURRENTLY`, each statement on its own outside a transaction.
+3. **`3-contract.sql`**: only after the last old instance is gone: drop the trigger, drop `name`/`photo`, drop the superseded index, rewrite legacy tombstone emails.
+4. Record it and apply the rest: `prisma migrate resolve --applied 20261207120000_users_profile_deletion_jobs`, then `prisma migrate deploy`.
 
-`20261207120000` took the shortcut (a single rename) on purpose, which is why
-Option B above assumes a short maintenance window for the application, not for
-the database.
+`test/e2e/rolling-migration.e2e.test.cjs` runs exactly these files on a legacy-shaped database while an "old" and a "new" client write concurrently, asserts each sees the other's writes, no statement fails, no INVALID index remains, and the final schema equals the plain-migration schema. Legacy `photo` URLs are deliberately not copied to `photoKey`.
+
+For any other rename use the same three steps: add the new column and sync trigger, switch readers and writers, then drop the old column in a later release.
