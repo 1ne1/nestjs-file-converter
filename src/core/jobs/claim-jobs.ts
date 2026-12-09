@@ -57,8 +57,13 @@ export interface ClaimOptions<T> {
 
 /**
  * Atomically claims due jobs for this worker. `FOR UPDATE SKIP LOCKED` lets
- * any number of instances poll concurrently without double-processing, and
- * the lease re-offers jobs whose worker died mid-run, up to JOB_MAX_ATTEMPTS:
+ * any number of instances poll concurrently without double-processing. The
+ * selection is a MATERIALIZED CTE joined by the UPDATE rather than an `id IN
+ * (SELECT ... LIMIT)` subquery, so it runs exactly once per statement. With
+ * the subquery form, six parallel claimers were seen on CI to return
+ * 10,10,0,0,0,12 rows for a limit of 10 (one claimer over its limit, jobs
+ * left unclaimed); the cause was inferred, not reproduced locally. The
+ * lease re-offers jobs whose worker died mid-run, up to JOB_MAX_ATTEMPTS:
  * a job that keeps crashing its worker is failed (and logged as an alert)
  * instead of being re-claimed forever.
  */
@@ -70,16 +75,18 @@ export async function claimJobs<T extends { id: string }>(
 ): Promise<T[]> {
   // `table` is a closed union of literals, never user input.
   const exhausted = await prisma.$queryRawUnsafe<T[]>(
-    `UPDATE "${table}"
-     SET "status" = 'FAILED',
-         "lockedUntil" = NULL,
-         "lastError" = 'Worker lease expired on the final attempt'
-     WHERE "id" IN (
+    `WITH picked AS MATERIALIZED (
        SELECT "id" FROM "${table}"
        WHERE "status" = 'RUNNING' AND "lockedUntil" < now() AND "attempts" >= $1
        FOR UPDATE SKIP LOCKED
      )
-     RETURNING *`,
+     UPDATE "${table}" AS j
+     SET "status" = 'FAILED',
+         "lockedUntil" = NULL,
+         "lastError" = 'Worker lease expired on the final attempt'
+     FROM picked
+     WHERE j."id" = picked."id"
+     RETURNING j.*`,
     JOB_MAX_ATTEMPTS,
   );
   for (const job of exhausted) {
@@ -96,11 +103,7 @@ export async function claimJobs<T extends { id: string }>(
   }
 
   return prisma.$queryRawUnsafe<T[]>(
-    `UPDATE "${table}"
-     SET "status" = 'RUNNING',
-         "attempts" = "attempts" + 1,
-         "lockedUntil" = now() + make_interval(secs => $1)
-     WHERE "id" IN (
+    `WITH picked AS MATERIALIZED (
        SELECT "id" FROM "${table}"
        WHERE ("status" = 'PENDING' AND "nextAttemptAt" <= now())
           OR ("status" = 'RUNNING' AND "lockedUntil" < now() AND "attempts" < $3)
@@ -108,7 +111,13 @@ export async function claimJobs<T extends { id: string }>(
        LIMIT $2
        FOR UPDATE SKIP LOCKED
      )
-     RETURNING *`,
+     UPDATE "${table}" AS j
+     SET "status" = 'RUNNING',
+         "attempts" = j."attempts" + 1,
+         "lockedUntil" = now() + make_interval(secs => $1)
+     FROM picked
+     WHERE j."id" = picked."id"
+     RETURNING j.*`,
     JOB_LEASE_SECONDS,
     limit,
     JOB_MAX_ATTEMPTS,

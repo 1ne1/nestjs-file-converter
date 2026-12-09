@@ -59,10 +59,7 @@ export class TransformationHistoryCleanupService {
    */
   async purgeBatch(): Promise<{ claimed: number; removed: number }> {
     const batch = await this.prisma.$queryRaw<ClaimedRecord[]>`
-      UPDATE "TransformationHistory"
-      SET "purgeLockedUntil" = now() + make_interval(secs => ${PURGE_LEASE_SECONDS}),
-          "purgeAttempts" = "purgeAttempts" + 1
-      WHERE "id" IN (
+      WITH picked AS MATERIALIZED (
         SELECT "id" FROM "TransformationHistory"
         WHERE "expiresAt" < now()
           AND ("purgeLockedUntil" IS NULL OR "purgeLockedUntil" < now())
@@ -71,7 +68,12 @@ export class TransformationHistoryCleanupService {
         LIMIT ${BATCH_SIZE}
         FOR UPDATE SKIP LOCKED
       )
-      RETURNING "id", "fileId", "purgeAttempts"`;
+      UPDATE "TransformationHistory" AS h
+      SET "purgeLockedUntil" = now() + make_interval(secs => ${PURGE_LEASE_SECONDS}),
+          "purgeAttempts" = h."purgeAttempts" + 1
+      FROM picked
+      WHERE h."id" = picked."id"
+      RETURNING h."id", h."fileId", h."purgeAttempts"`;
 
     const outcomes = await mapWithConcurrency(
       batch,
