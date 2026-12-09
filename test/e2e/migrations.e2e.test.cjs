@@ -362,3 +362,26 @@ test('RBAC explicit actions: creates the policy row when there is none, and is i
       before,
     );
   }));
+
+test('#33: grants that exist before the grant-id migration get unique ids instead of aborting it', () =>
+  withDb(async (c) => {
+    await applyMigrations(c, { to: '20260928071153_add_transformation_history' });
+    await c.query(
+      `INSERT INTO "Role" ("id","name","updatedAt") VALUES ('r1','a',now()),('r2','b',now())`,
+    );
+    await c.query(
+      `INSERT INTO "Permission" ("id","name") VALUES ('p1','widgets'),('p2','gadgets')`,
+    );
+    await c.query(
+      `INSERT INTO "RolePermission" ("roleId","permissionId") VALUES ('r1','p1'),('r1','p2'),('r2','p1')`,
+    );
+
+    await applyMigrations(c, {
+      only: ['20260928094716_rbac_actions_and_grant_ids'],
+    });
+
+    const { rows } = await c.query(`SELECT "id" FROM "RolePermission"`);
+    assert.equal(rows.length, 3);
+    assert.equal(new Set(rows.map((r) => r.id)).size, 3);
+    assert.ok(rows.every((r) => typeof r.id === 'string' && r.id.length > 0));
+  }));
