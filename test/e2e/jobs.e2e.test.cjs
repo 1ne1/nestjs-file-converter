@@ -165,7 +165,11 @@ describe('job queue (real Postgres)', () => {
       );
       const ids = batches.flat().map((j) => j.id);
       assert.equal(new Set(ids).size, ids.length, 'a job was claimed twice');
-      assert.equal(ids.length, 40);
+      assert.equal(
+        ids.length,
+        40,
+        `claimed ${ids.length} of 40; per claimer: ${batches.map((b) => b.length).join(',')}`,
+      );
     });
   });
 

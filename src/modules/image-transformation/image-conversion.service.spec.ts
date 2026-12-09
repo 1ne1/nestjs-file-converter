@@ -72,6 +72,30 @@ describe('ImageConversionService', () => {
     expect(metadata.format).toBe('jpeg');
   });
 
+  it('bakes the EXIF orientation into the pixels (#30)', async () => {
+    // 10 wide x 20 tall, tagged "rotate 90 degrees": upright it is 20 x 10.
+    const sideways = await sharp({
+      create: {
+        width: 10,
+        height: 20,
+        channels: 3,
+        background: { r: 0, g: 128, b: 0 },
+      },
+    })
+      .jpeg()
+      .withMetadata({ orientation: 6 })
+      .toBuffer();
+
+    const output = await service.convert({
+      buffer: sideways,
+      extFormat: 'jpeg',
+      targetFormat: 'png',
+    });
+
+    const metadata = await sharp(output).metadata();
+    expect([metadata.width, metadata.height]).toEqual([20, 10]);
+  });
+
   it('converts jpeg to png', async () => {
     const output = await service.convert({
       buffer: await blueJpeg(),

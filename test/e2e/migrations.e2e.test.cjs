@@ -385,3 +385,44 @@ test('#33: grants that exist before the grant-id migration get unique ids instea
     assert.equal(new Set(rows.map((r) => r.id)).size, 3);
     assert.ok(rows.every((r) => typeof r.id === 'string' && r.id.length > 0));
   }));
+
+test('#28: the migrated schema has the indexes and the EmailChallenge foreign key the review asked for', () =>
+  withDb(async (c) => {
+    await applyMigrations(c);
+    const { rows } = await c.query(
+      `SELECT tablename, indexdef FROM pg_indexes WHERE schemaname = 'public'`,
+    );
+    const hasIndex = (table, columns) =>
+      rows.some(
+        (r) =>
+          r.tablename === table &&
+          r.indexdef.replaceAll('"', '').includes(`(${columns.join(', ')})`),
+      );
+    assert.ok(hasIndex('User', ['createdAt', 'id']), 'User(createdAt, id)');
+    assert.ok(hasIndex('User', ['status']), 'User(status)');
+    assert.ok(hasIndex('UserRole', ['roleId']), 'UserRole(roleId)');
+    assert.ok(
+      hasIndex('RolePermission', ['permissionId']),
+      'RolePermission(permissionId)',
+    );
+    assert.ok(
+      hasIndex('TransformationHistory', ['userId', 'createdAt', 'id']),
+      'TransformationHistory(userId, createdAt, id)',
+    );
+    assert.ok(
+      rows.some((r) => r.tablename === 'User' && /gin_trgm_ops/.test(r.indexdef)),
+      'trigram index for the user search',
+    );
+
+    const fk = await c.query(
+      `SELECT 1
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage k USING (constraint_name, table_schema)
+         JOIN information_schema.constraint_column_usage u USING (constraint_name, table_schema)
+        WHERE tc.constraint_type = 'FOREIGN KEY'
+          AND tc.table_name = 'EmailChallenge'
+          AND k.column_name = 'userId'
+          AND u.table_name = 'User'`,
+    );
+    assert.equal(fk.rowCount, 1, 'EmailChallenge.userId -> User foreign key');
+  }));

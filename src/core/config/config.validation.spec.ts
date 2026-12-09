@@ -108,3 +108,23 @@ describe('validateConfig numeric variables', () => {
     ).not.toThrow();
   });
 });
+
+describe('validateConfig secrets (#19)', () => {
+  it.each(['COOKIE_SECRET', 'JWT_ACCESS_SECRET', 'JWT_REFRESH_SECRET'])(
+    'rejects a %s shorter than 32 characters',
+    (key) => {
+      expect(() => validateConfig({ ...valid, [key]: 'x'.repeat(31) })).toThrow(
+        new RegExp(key),
+      );
+    },
+  );
+
+  it.each(['COOKIE_SECRET', 'JWT_ACCESS_SECRET', 'JWT_REFRESH_SECRET'])(
+    'accepts a %s of exactly 32 characters',
+    (key) => {
+      expect(() =>
+        validateConfig({ ...valid, [key]: 'x'.repeat(32) }),
+      ).not.toThrow();
+    },
+  );
+});
