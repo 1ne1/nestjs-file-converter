@@ -41,14 +41,34 @@ export class StorageCleanupService {
     });
   }
 
+  /** Jobs claimed per round. */
+  private static readonly BATCH = 50;
+  /** Deletes in flight at once within a round. */
+  private static readonly CONCURRENCY = 10;
+  /** Keep draining within one tick, but stop before the next one starts. */
+  private static readonly TICK_BUDGET_MS = 8_000;
+
+  private ticking = false;
+
   @Interval(10_000)
   async tick(): Promise<void> {
+    if (this.ticking) return;
+    this.ticking = true;
     try {
-      await this.processDue();
+      const deadline = Date.now() + StorageCleanupService.TICK_BUDGET_MS;
+      let claimed: number;
+      do {
+        claimed = await this.processDue(StorageCleanupService.BATCH);
+      } while (
+        claimed === StorageCleanupService.BATCH &&
+        Date.now() < deadline
+      );
     } catch (error) {
       this.logger.error(
         `Storage cleanup tick failed: ${error instanceof Error ? error.message : String(error)}`,
       );
+    } finally {
+      this.ticking = false;
     }
   }
 
@@ -59,27 +79,40 @@ export class StorageCleanupService {
       limit,
     );
 
-    for (const job of jobs) {
-      try {
-        await this.storage.delete(job.storageKey);
-        await this.prisma.storageCleanupJob.delete({ where: { id: job.id } });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        const exhausted = job.attempts >= JOB_MAX_ATTEMPTS;
-        this.logger.warn(
-          `Cleanup of ${job.storageKey} failed (attempt ${job.attempts}): ${message}`,
-        );
-        await this.prisma.storageCleanupJob.update({
-          where: { id: job.id },
-          data: {
-            status: exhausted ? JobStatus.FAILED : JobStatus.PENDING,
-            nextAttemptAt: backoffDate(job.attempts),
-            lastError: message.slice(0, 500),
-          },
-        });
+    let next = 0;
+    const lane = async (): Promise<void> => {
+      while (next < jobs.length) {
+        await this.processOne(jobs[next++]);
       }
-    }
+    };
+    await Promise.all(
+      Array.from(
+        { length: Math.min(StorageCleanupService.CONCURRENCY, jobs.length) },
+        lane,
+      ),
+    );
 
     return jobs.length;
+  }
+
+  private async processOne(job: ClaimedCleanupJob): Promise<void> {
+    try {
+      await this.storage.delete(job.storageKey);
+      await this.prisma.storageCleanupJob.delete({ where: { id: job.id } });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const exhausted = job.attempts >= JOB_MAX_ATTEMPTS;
+      this.logger.warn(
+        `Cleanup of ${job.storageKey} failed (attempt ${job.attempts}): ${message}`,
+      );
+      await this.prisma.storageCleanupJob.update({
+        where: { id: job.id },
+        data: {
+          status: exhausted ? JobStatus.FAILED : JobStatus.PENDING,
+          nextAttemptAt: backoffDate(job.attempts),
+          lastError: message.slice(0, 500),
+        },
+      });
+    }
   }
 }

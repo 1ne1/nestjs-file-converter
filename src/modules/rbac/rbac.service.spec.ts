@@ -18,9 +18,16 @@ describe('RbacService', () => {
       {
         name: 'admin',
         permissions: [
-          { permission: { name: 'users' }, actions: [] },
+          {
+            permission: { name: 'users' },
+            actions: [{ action: 'list' }, { action: 'delete_any' }],
+          },
           { permission: { name: 'rbac' }, actions: [{ action: 'manage' }] },
         ],
+      },
+      {
+        name: 'empty',
+        permissions: [{ permission: { name: 'users' }, actions: [] }],
       },
       {
         name: 'reader',
@@ -118,6 +125,84 @@ describe('RbacService', () => {
     });
   });
 
+  describe('serialised reloads', () => {
+    const deferred = <T>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((r) => (resolve = r));
+      return { promise, resolve };
+    };
+
+    it('never runs two loads at once, and runs them in call order', async () => {
+      const gates = [deferred<void>(), deferred<void>()];
+      const order: string[] = [];
+      let running = 0;
+      let overlapped = false;
+      let call = 0;
+      prisma.$transaction.mockImplementation(async () => {
+        const n = call++;
+        order.push(`start${n}`);
+        if (++running > 1) overlapped = true;
+        await gates[n].promise;
+        running--;
+        order.push(`end${n}`);
+        return {
+          version: BigInt(10 + n),
+          roles: policy.roles,
+          permissions: policy.permissions,
+        };
+      });
+
+      const first = service.reload();
+      const second = service.reload();
+      await new Promise((r) => setImmediate(r));
+      expect(order).toEqual(['start0']);
+
+      // The newer load is released first; the older must still not win.
+      gates[1].resolve();
+      gates[0].resolve();
+      await Promise.all([first, second]);
+
+      expect(overlapped).toBe(false);
+      expect(order).toEqual(['start0', 'end0', 'start1', 'end1']);
+      expect(service.policyVersion).toBe(BigInt(11));
+    });
+
+    it('does not swap in a snapshot older than the loaded one', async () => {
+      givenPolicy(BigInt(7));
+      await service.reload();
+
+      givenPolicy(BigInt(5));
+      await service.reload();
+
+      expect(service.policyVersion).toBe(BigInt(7));
+    });
+
+    it('a sync queued behind a reload sees the version that reload wrote', async () => {
+      const gate = deferred<void>();
+      prisma.$transaction.mockImplementationOnce(async () => {
+        await gate.promise;
+        return {
+          version: BigInt(8),
+          roles: policy.roles,
+          permissions: policy.permissions,
+        };
+      });
+      const reloading = service.reload();
+      const syncing = service.sync();
+      prisma.rbacPolicyState.findUnique.mockResolvedValue({
+        version: BigInt(8),
+      });
+      prisma.$transaction.mockClear();
+
+      gate.resolve();
+      await Promise.all([reloading, syncing]);
+
+      // Only the reload loaded; sync found that version current.
+      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+      expect(service.policyVersion).toBe(BigInt(8));
+    });
+  });
+
   describe('sync', () => {
     it('reloads only when the persisted version changed', async () => {
       await service.reload();
@@ -157,10 +242,35 @@ describe('RbacService', () => {
       await service.reload();
     });
 
-    it('allows any existing action when the grant lists none', async () => {
+    it('allows every action an explicit grant lists', async () => {
       givenUserRoles('admin');
       expect(await service.hasPermission('u', 'users@delete_any')).toBe(true);
       expect(await service.hasPermission('u', 'users@list')).toBe(true);
+    });
+
+    it('allows nothing when a grant lists no actions', async () => {
+      givenUserRoles('empty');
+      expect(await service.hasPermission('u', 'users@list')).toBe(false);
+      expect(await service.hasPermission('u', 'users@delete_any')).toBe(false);
+    });
+
+    it('does not extend a grant to an action added to the permission later', async () => {
+      givenUserRoles('reader');
+      await service.reload();
+      prisma.permission.findMany.mockResolvedValue([
+        {
+          name: 'users',
+          actions: [
+            { action: 'list' },
+            { action: 'delete_any' },
+            { action: 'export' },
+          ],
+        },
+        policy.permissions[1],
+      ]);
+      await service.reload();
+
+      expect(await service.hasPermission('u', 'users@export')).toBe(false);
     });
 
     it('allows only the listed actions of a restricted grant', async () => {

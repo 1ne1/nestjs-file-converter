@@ -214,6 +214,26 @@ describe('AuthController', () => {
       expect(result).toEqual({ success: true });
       expect(res.setCookie).toHaveBeenCalledTimes(2);
     });
+
+    it('scopes the refresh cookie to /auth/refresh and the access cookie to /', async () => {
+      authService.refresh.mockResolvedValue(tokens);
+
+      await controller.refresh(
+        { cookies: { refresh_token: 'old-refresh' } } as any,
+        res as any,
+      );
+
+      expect(res.setCookie).toHaveBeenCalledWith(
+        'refresh_token',
+        'refresh-token',
+        expect.objectContaining({ path: '/auth/refresh' }),
+      );
+      expect(res.setCookie).toHaveBeenCalledWith(
+        'access_token',
+        'access-token',
+        expect.objectContaining({ path: '/' }),
+      );
+    });
   });
 
   describe('logout', () => {
@@ -225,6 +245,10 @@ describe('AuthController', () => {
       });
       expect(res.clearCookie).toHaveBeenCalledWith('refresh_token', {
         path: '/',
+      });
+      // The cookie is set under /auth/refresh, so that is the path to clear.
+      expect(res.clearCookie).toHaveBeenCalledWith('refresh_token', {
+        path: '/auth/refresh',
       });
       expect(result).toEqual({ success: true });
     });

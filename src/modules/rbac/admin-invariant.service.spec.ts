@@ -16,6 +16,34 @@ describe('AdminInvariantService', () => {
     service = new AdminInvariantService(prisma);
   });
 
+  it('takes the lock before counting, counts around the operation, in that order', async () => {
+    const order: string[] = [];
+    tx.$executeRaw.mockImplementation(() => {
+      order.push('lock');
+      return Promise.resolve(1);
+    });
+    tx.user.count.mockImplementation(() => {
+      order.push('count');
+      return Promise.resolve(2);
+    });
+
+    await service.guarded(() => {
+      order.push('op');
+      return Promise.resolve();
+    });
+
+    expect(order).toEqual(['lock', 'count', 'op', 'count']);
+  });
+
+  it('rolls back (propagates) when the operation itself throws, without recounting', async () => {
+    tx.user.count.mockResolvedValue(2);
+
+    await expect(
+      service.guarded(() => Promise.reject(new Error('boom'))),
+    ).rejects.toThrow('boom');
+    expect(tx.user.count).toHaveBeenCalledTimes(1);
+  });
+
   it('takes the advisory lock and returns the operation result', async () => {
     tx.user.count.mockResolvedValue(2);
 
@@ -56,6 +84,11 @@ describe('AdminInvariantService', () => {
 
     const where = tx.user.count.mock.calls[0][0].where;
     expect(where.status).toBe('ACTIVE');
-    expect(JSON.stringify(where)).toContain('"manage"');
+    // Both the permission and the grant must carry the action: a grant
+    // with no matching action row grants nothing and is not an administrator.
+    const permissions = where.roles.some.role.permissions.some;
+    expect(permissions.permission.actions.some.action).toBe('manage');
+    expect(permissions.actions.some.action).toBe('manage');
+    expect(permissions.permission.name).toBe('rbac');
   });
 });

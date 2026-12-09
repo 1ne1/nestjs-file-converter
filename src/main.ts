@@ -2,15 +2,11 @@ import 'dotenv/config';
 import './core/telemetry/tracing';
 
 import { NestFactory } from '@nestjs/core';
-import {
-  FastifyAdapter,
-  NestFastifyApplication,
-} from '@nestjs/platform-fastify';
+import { NestFastifyApplication } from '@nestjs/platform-fastify';
 import { Logger } from 'nestjs-pino';
 
 import { ConfigService } from '@/core/config/config.service';
-import { generateRequestId } from '@/core/http/request-id';
-import { parseTrustProxy } from '@/core/http/trust-proxy';
+import { createFastifyAdapter } from '@/core/http/create-adapter';
 
 import { AppModule } from './core/app/app.module';
 import { configureApp } from './core/app/configure-app';
@@ -18,15 +14,14 @@ import { configureApp } from './core/app/configure-app';
 async function bootstrap() {
   const app = await NestFactory.create<NestFastifyApplication>(
     AppModule,
-    new FastifyAdapter({
-      trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
-      genReqId: generateRequestId,
-    }),
+    createFastifyAdapter(),
     { bufferLogs: true },
   );
 
   app.useLogger(app.get(Logger));
   await configureApp(app);
+  // Run OnApplicationShutdown (closes Redis, pools) on SIGTERM/SIGINT.
+  app.enableShutdownHooks();
 
   const config = app.get(ConfigService);
   await app.listen(config.get('PORT'), config.get('HOST'));

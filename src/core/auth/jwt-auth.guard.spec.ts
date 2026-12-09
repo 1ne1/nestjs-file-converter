@@ -9,6 +9,8 @@ function makeContext(cookies: Record<string, string>) {
     switchToHttp: () => ({
       getRequest: () => ({ cookies }),
     }),
+    getHandler: () => undefined,
+    getClass: () => undefined,
   } as any;
 }
 
@@ -17,6 +19,7 @@ describe('JwtAuthGuard', () => {
   let config: any;
   let users: any;
   let guard: JwtAuthGuard;
+  let reflector: any;
 
   beforeEach(() => {
     jwt = { verifyAsync: jest.fn() };
@@ -31,7 +34,8 @@ describe('JwtAuthGuard', () => {
       ),
     };
     users = { findById: jest.fn() };
-    guard = new JwtAuthGuard(jwt, config, users);
+    reflector = { getAllAndOverride: jest.fn().mockReturnValue(undefined) };
+    guard = new JwtAuthGuard(jwt, config, users, reflector);
   });
 
   it('throws UnauthorizedException when the access token cookie is missing', async () => {
@@ -100,6 +104,8 @@ describe('JwtAuthGuard', () => {
     const request: any = { cookies: { access_token: 'good-token' } };
     const context = {
       switchToHttp: () => ({ getRequest: () => request }),
+      getHandler: () => undefined,
+      getClass: () => undefined,
     } as any;
 
     expect(await guard.canActivate(context)).toBe(true);
@@ -132,5 +138,43 @@ describe('JwtAuthGuard', () => {
       UnauthorizedException,
     );
     expect(users.findById).not.toHaveBeenCalled();
+  });
+
+  describe('DELETING users', () => {
+    const arrange = () => {
+      jwt.verifyAsync.mockResolvedValue({ sub: 'u1', typ: 'access' });
+      users.findById.mockResolvedValue({
+        id: 'u1',
+        email: 'a@b.c',
+        status: UserStatus.DELETING,
+      });
+    };
+
+    it('are rejected by default', async () => {
+      arrange();
+      await expect(
+        guard.canActivate(makeContext({ access_token: 't' })),
+      ).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('are admitted on routes marked AllowDeleting', async () => {
+      arrange();
+      reflector.getAllAndOverride.mockReturnValue(true);
+      await expect(
+        guard.canActivate(makeContext({ access_token: 't' })),
+      ).resolves.toBe(true);
+    });
+
+    it('DELETED users are rejected even on AllowDeleting routes', async () => {
+      jwt.verifyAsync.mockResolvedValue({ sub: 'u1', typ: 'access' });
+      users.findById.mockResolvedValue({
+        id: 'u1',
+        status: UserStatus.DELETED,
+      });
+      reflector.getAllAndOverride.mockReturnValue(true);
+      await expect(
+        guard.canActivate(makeContext({ access_token: 't' })),
+      ).rejects.toThrow(UnauthorizedException);
+    });
   });
 });

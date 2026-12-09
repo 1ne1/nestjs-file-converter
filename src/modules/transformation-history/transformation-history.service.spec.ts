@@ -18,6 +18,8 @@ describe('TransformationHistoryService', () => {
       findMany: jest.Mock;
       findUnique: jest.Mock;
     };
+    $queryRaw: jest.Mock;
+    $transaction: jest.Mock;
   };
   let storage: { upload: jest.Mock; download: jest.Mock; delete: jest.Mock };
   let config: { get: jest.Mock };
@@ -33,6 +35,8 @@ describe('TransformationHistoryService', () => {
         findMany: jest.fn(),
         findUnique: jest.fn(),
       },
+      $queryRaw: jest.fn().mockResolvedValue([{ status: 'ACTIVE' }]),
+      $transaction: jest.fn((fn: (tx: unknown) => unknown) => fn(prisma)),
     };
     storage = {
       upload: jest.fn().mockResolvedValue(undefined),
@@ -125,12 +129,51 @@ describe('TransformationHistoryService', () => {
       expect(data.fileId).toBeUndefined();
     });
 
-    it('swallows a Prisma failure without throwing', async () => {
+    it.each(['DELETING', 'DELETED'])(
+      'writes nothing for an account that is %s',
+      async (status) => {
+        prisma.$queryRaw.mockResolvedValue([{ status }]);
+
+        await service.record(baseParams);
+
+        expect(prisma.transformationHistory.create).not.toHaveBeenCalled();
+      },
+    );
+
+    it('writes nothing when the account row is gone', async () => {
+      prisma.$queryRaw.mockResolvedValue([]);
+      await service.record(baseParams);
+      expect(prisma.transformationHistory.create).not.toHaveBeenCalled();
+    });
+
+    it('reports success with true', async () => {
+      await expect(service.record(baseParams)).resolves.toBe(true);
+    });
+
+    it('swallows a Prisma failure without throwing and reports false, without logging its arguments', async () => {
+      const log = jest
+        .spyOn((service as any).logger, 'error')
+        .mockImplementation(() => undefined);
+      const err = Object.assign(
+        new Error('args: victim@example.com $argon2id'),
+        {
+          name: 'PrismaClientKnownRequestError',
+          code: 'P2002',
+        },
+      );
+      prisma.transformationHistory.create.mockRejectedValue(err);
+
+      await expect(service.record(baseParams)).resolves.toBe(false);
+      expect(String(log.mock.calls[0][0])).toContain('P2002');
+      expect(String(log.mock.calls[0][0])).not.toContain('victim');
+    });
+
+    it('swallows a generic failure without throwing', async () => {
       prisma.transformationHistory.create.mockRejectedValue(
         new Error('db down'),
       );
 
-      await expect(service.record(baseParams)).resolves.toBeUndefined();
+      await expect(service.record(baseParams)).resolves.toBe(false);
     });
 
     it('computes expiresAt from the configured retention days', async () => {

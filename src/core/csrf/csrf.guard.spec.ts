@@ -69,4 +69,38 @@ describe('CsrfGuard', () => {
   it('lets cookie-less clients (curl, pre-login) through without an Origin', () => {
     expect(run('POST')).toBe(true);
   });
+
+  it.each(['POST', 'PUT', 'PATCH', 'DELETE'])(
+    '%s is checked: a foreign origin is rejected, an allowed one passes',
+    (method) => {
+      expect(() =>
+        run(method, { origin: 'https://evil.example' }, { access_token: 'x' }),
+      ).toThrow(ForbiddenException);
+      expect(
+        run(
+          method,
+          { origin: 'https://app.example.com' },
+          { access_token: 'x' },
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it.each(['access_token', 'refresh_token'])(
+    'a lone %s cookie without Origin/Referer counts as credentials',
+    (cookie) => {
+      expect(() => run('DELETE', {}, { [cookie]: 'x' })).toThrow(
+        ForbiddenException,
+      );
+      expect(() => run('PUT', {}, { [cookie]: 'x' })).toThrow(
+        ForbiddenException,
+      );
+    },
+  );
+
+  it.each(['GET', 'HEAD', 'OPTIONS'])('%s is never checked', (method) => {
+    expect(
+      run(method, { origin: 'https://evil.example' }, { refresh_token: 'x' }),
+    ).toBe(true);
+  });
 });

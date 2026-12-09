@@ -22,7 +22,7 @@ import {
 import { Throttle } from '@nestjs/throttler';
 import type { FastifyReply } from 'fastify';
 
-import { JwtAuthGuard } from '@/core/auth/jwt-auth.guard';
+import { AllowDeleting, JwtAuthGuard } from '@/core/auth/jwt-auth.guard';
 import type { AuthenticatedRequest } from '@/core/auth/jwt-auth.guard';
 import {
   challengeSecretOf,
@@ -263,6 +263,7 @@ export class UsersController {
   @Post(':userId/delete/confirm')
   @Throttle(SENSITIVE_THROTTLE)
   @UseGuards(JwtAuthGuard)
+  @AllowDeleting()
   @HttpCode(202)
   async confirmDeleteOtp(
     @Param('userId', ParseUUIDPipe) userId: string,
@@ -295,6 +296,7 @@ export class UsersController {
   /** Admin view of a user's latest deletion job. */
   @Get(':userId/deletion-status')
   @UseGuards(JwtAuthGuard)
+  @AllowDeleting()
   async deletionStatus(
     @Param('userId', ParseUUIDPipe) userId: string,
     @Req() req: AuthenticatedRequest,

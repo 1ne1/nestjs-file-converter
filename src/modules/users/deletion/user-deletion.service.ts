@@ -6,7 +6,7 @@ import {
 } from '@nestjs/common';
 
 import { PrismaService } from '@/core/database/prisma.service';
-import { JobStatus, UserStatus } from '@/generated/prisma/client';
+import { JobStatus, Prisma, UserStatus } from '@/generated/prisma/client';
 import { AdminInvariantService } from '@/modules/rbac/admin-invariant.service';
 
 export type DeletionState = 'deleting' | 'deleted' | 'failed';
@@ -51,21 +51,27 @@ export class UserDeletionService {
   ) {}
 
   /**
-   * Marks the user DELETING (which immediately ends their sessions, since the
-   * auth guard only admits ACTIVE users) and queues the erasure job. Replays
-   * with the same Idempotency-Key return the original job.
+   * Marks the user DELETING (which ends their sessions, since the auth guard
+   * only admits ACTIVE users) and queues the erasure job. Replays with the
+   * same Idempotency-Key return the original job. A job that exhausted its
+   * attempts (FAILED) is reset to PENDING when deletion is requested again.
+   *
+   * `inTx` runs in the same transaction after the job exists, and any error
+   * it (or the last-admin check) throws rolls everything back: this is how a
+   * confirmed challenge is consumed atomically with the deletion.
    */
   async start(
     userId: string,
     actorUserId: string,
     idempotencyKey?: string,
-  ): Promise<{ job: DeletionJobView; created: boolean }> {
+    inTx?: (tx: Prisma.TransactionClient, job: { id: string }) => Promise<void>,
+  ): Promise<{ job: DeletionJobView; created: boolean; resumed: boolean }> {
     const result = await this.adminInvariant.guarded(async (tx) => {
       if (idempotencyKey) {
         const replay = await tx.userDeletionJob.findUnique({
           where: { userId_idempotencyKey: { userId, idempotencyKey } },
         });
-        if (replay) return { job: replay, created: false };
+        if (replay) return { job: replay, created: false, resumed: false };
       }
 
       const user = await tx.user.findUnique({ where: { id: userId } });
@@ -73,6 +79,23 @@ export class UserDeletionService {
         throw new NotFoundException('User not found');
       }
       if (user.status === UserStatus.DELETING) {
+        const latest = await tx.userDeletionJob.findFirst({
+          where: { userId },
+          orderBy: { createdAt: 'desc' },
+        });
+        if (latest?.status === JobStatus.FAILED) {
+          const job = await tx.userDeletionJob.update({
+            where: { id: latest.id },
+            data: {
+              status: JobStatus.PENDING,
+              attempts: 0,
+              lockedUntil: null,
+              nextAttemptAt: new Date(),
+            },
+          });
+          await inTx?.(tx, job);
+          return { job, created: false, resumed: true };
+        }
         throw new ConflictException({
           statusCode: 409,
           code: 'deletion_in_progress',
@@ -87,7 +110,8 @@ export class UserDeletionService {
       const job = await tx.userDeletionJob.create({
         data: { userId, idempotencyKey },
       });
-      return { job, created: true };
+      await inTx?.(tx, job);
+      return { job, created: true, resumed: false };
     });
 
     if (result.created) {
@@ -95,7 +119,16 @@ export class UserDeletionService {
         `Deletion job ${result.job.id} queued for user ${userId} by user ${actorUserId}`,
       );
     }
-    return { job: toView(result.job), created: result.created };
+    if (result.resumed) {
+      this.logger.warn(
+        `Failed deletion job ${result.job.id} for user ${userId} reset to PENDING by user ${actorUserId}`,
+      );
+    }
+    return {
+      job: toView(result.job),
+      created: result.created,
+      resumed: result.resumed,
+    };
   }
 
   async getStatus(userId: string, jobId?: string): Promise<DeletionJobView> {

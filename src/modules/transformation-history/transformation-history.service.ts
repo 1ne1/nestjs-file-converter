@@ -7,6 +7,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 
+import { loggableDetail } from '@/core/app/all-exceptions.filter';
 import { PrismaService } from '@/core/database/prisma.service';
 import { ConfigService } from '@/core/config/config.service';
 import { SignedCursorService } from '@/core/pagination/signed-cursor.service';
@@ -77,7 +78,12 @@ export class TransformationHistoryService {
     private readonly cursors: SignedCursorService,
   ) {}
 
-  async record(params: RecordTransformationParams): Promise<void> {
+  /**
+   * Best-effort: a failure never fails the conversion. Returns false when the
+   * row (and, for save=true, the queued result) could not be written, so the
+   * caller can tell the client the save was not accepted.
+   */
+  async record(params: RecordTransformationParams): Promise<boolean> {
     try {
       const retentionDays = this.config.get('HISTORY_RETENTION_DAYS');
       const expiresAt = new Date(
@@ -113,27 +119,47 @@ export class TransformationHistoryService {
         }
       }
 
-      await this.prisma.transformationHistory.create({
-        data: {
-          userId: params.userId,
-          type: params.type,
-          sourceFormat: params.sourceFormat,
-          targetFormat: params.targetFormat,
-          status: params.status,
-          fileSize: params.fileSize,
-          durationMs: params.durationMs,
-          errorCode: params.errorCode,
-          fileId,
-          fileContentType,
-          saveState,
-          saveJob: save,
-          expiresAt,
-        },
+      await this.prisma.$transaction(async (tx) => {
+        // A request that passed the auth guard just before the account started
+        // being erased must not add rows after the eraser has swept them. The
+        // share lock orders this insert against the status change: either the
+        // deletion starts first and we see it here, or it waits for this
+        // commit and the eraser (which runs after it) finds the row.
+        const owner = await tx.$queryRaw<{ status: string }[]>`
+          SELECT "status"::text AS "status" FROM "User"
+          WHERE "id" = ${params.userId} FOR SHARE`;
+        if (
+          owner.length === 0 ||
+          owner[0].status === 'DELETING' ||
+          owner[0].status === 'DELETED'
+        ) {
+          return;
+        }
+
+        await tx.transformationHistory.create({
+          data: {
+            userId: params.userId,
+            type: params.type,
+            sourceFormat: params.sourceFormat,
+            targetFormat: params.targetFormat,
+            status: params.status,
+            fileSize: params.fileSize,
+            durationMs: params.durationMs,
+            errorCode: params.errorCode,
+            fileId,
+            fileContentType,
+            saveState,
+            saveJob: save,
+            expiresAt,
+          },
+        });
       });
+      return true;
     } catch (error) {
       this.logger.error(
-        `Failed to record transformation history: ${String(error)}`,
+        `Failed to record transformation history: ${loggableDetail(error)}`,
       );
+      return false;
     }
   }
 

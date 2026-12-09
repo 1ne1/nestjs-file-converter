@@ -8,6 +8,7 @@ import { ChallengeModule } from '@/core/challenge/challenge.module';
 import { ConfigModule } from '@/core/config/config.module';
 import { DatabaseModule } from '@/core/database/database.module';
 import { HealthModule } from '@/core/health/health.module';
+import { TelemetryShutdown } from '@/core/telemetry/telemetry-shutdown';
 import { MailModule } from '@/core/mail/mail.module';
 import { PaginationModule } from '@/core/pagination/pagination.module';
 import { StorageModule } from '@/core/storage/storage.module';
@@ -42,6 +43,9 @@ import { UsersModule } from '@/modules/users/users.module';
     TransformationModule,
     ImageTransformationModule,
   ],
-  providers: [{ provide: APP_FILTER, useClass: AllExceptionsFilter }],
+  providers: [
+    { provide: APP_FILTER, useClass: AllExceptionsFilter },
+    TelemetryShutdown,
+  ],
 })
 export class AppModule {}

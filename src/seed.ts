@@ -26,6 +26,11 @@ async function main() {
       bootstrapAdminPassword: password,
     });
     console.log('RBAC seed complete', summary);
+    if (summary.bootstrapAdmin === 'refused') {
+      console.warn(
+        `BOOTSTRAP_ADMIN_EMAIL ${process.env.BOOTSTRAP_ADMIN_EMAIL} belongs to an account that is not ACTIVE; it was not promoted to administrator.`,
+      );
+    }
   } finally {
     await prisma.$disconnect();
   }

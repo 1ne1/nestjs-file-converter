@@ -4,6 +4,7 @@ import {
   DeleteObjectCommand,
   GetObjectCommand,
   HeadBucketCommand,
+  ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
@@ -22,6 +23,13 @@ export class StorageService implements OnModuleInit {
       endpoint: config.get('STORAGE_ENDPOINT'),
       region: config.get('STORAGE_REGION'),
       forcePathStyle: config.get('STORAGE_FORCE_PATH_STYLE'),
+      requestHandler: {
+        connectionTimeout: config.get('STORAGE_CONNECT_TIMEOUT_MS'),
+        requestTimeout: config.get('STORAGE_REQUEST_TIMEOUT_MS'),
+        // requestTimeout only logs a warning unless this is set.
+        throwOnRequestTimeout: true,
+        socketTimeout: config.get('STORAGE_REQUEST_TIMEOUT_MS'),
+      },
       credentials: {
         accessKeyId: config.get('STORAGE_ACCESS_KEY_ID'),
         secretAccessKey: config.get('STORAGE_SECRET_ACCESS_KEY'),
@@ -67,6 +75,35 @@ export class StorageService implements OnModuleInit {
     await this.client.send(
       new DeleteObjectCommand({ Bucket: this.bucket, Key: key }),
     );
+  }
+
+  /** Lists every key under `prefix` (paginated). */
+  async list(prefix: string): Promise<string[]> {
+    const keys: string[] = [];
+    let token: string | undefined;
+    do {
+      const page = await this.client.send(
+        new ListObjectsV2Command({
+          Bucket: this.bucket,
+          Prefix: prefix,
+          ContinuationToken: token,
+        }),
+      );
+      for (const object of page.Contents ?? []) {
+        if (object.Key) keys.push(object.Key);
+      }
+      token = page.IsTruncated ? page.NextContinuationToken : undefined;
+    } while (token);
+    return keys;
+  }
+
+  /** Deletes every object under `prefix`; returns how many were removed. */
+  async deletePrefix(prefix: string): Promise<number> {
+    const keys = await this.list(prefix);
+    for (const key of keys) {
+      await this.delete(key);
+    }
+    return keys.length;
   }
 
   async ping(): Promise<void> {

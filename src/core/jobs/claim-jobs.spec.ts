@@ -3,13 +3,16 @@ import { JOB_LEASE_SECONDS, backoffDate, claimJobs } from './claim-jobs';
 describe('claimJobs', () => {
   it('claims with SKIP LOCKED and a lease, scoped to the given table', async () => {
     const prisma = {
-      $queryRawUnsafe: jest.fn().mockResolvedValue([{ id: 'a' }]),
+      $queryRawUnsafe: jest
+        .fn()
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ id: 'a' }]),
     };
 
     const jobs = await claimJobs(prisma as never, 'UserDeletionJob', 3);
 
     expect(jobs).toEqual([{ id: 'a' }]);
-    const [sql, lease, limit] = prisma.$queryRawUnsafe.mock.calls[0];
+    const [sql, lease, limit] = prisma.$queryRawUnsafe.mock.calls[1];
     expect(sql).toContain('"UserDeletionJob"');
     expect(sql).toContain('FOR UPDATE SKIP LOCKED');
     expect([lease, limit]).toEqual([JOB_LEASE_SECONDS, 3]);

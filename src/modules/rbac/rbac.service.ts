@@ -12,8 +12,7 @@ import { PrismaService } from '@/core/database/prisma.service';
 import { splitPermission } from './permission-catalog';
 
 interface Grant {
-  /** null = every action of the permission. */
-  actions: Set<string> | null;
+  actions: Set<string>;
 }
 
 interface PolicySnapshot {
@@ -30,6 +29,8 @@ export class RbacService implements OnModuleInit, OnModuleDestroy {
   private snapshot: PolicySnapshot | null = null;
   private lastVerifiedAt = 0;
   private timer: NodeJS.Timeout | undefined;
+  /** Tail of the reload/sync queue: loads never overlap. */
+  private queue: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -56,8 +57,18 @@ export class RbacService implements OnModuleInit, OnModuleDestroy {
     clearInterval(this.timer);
   }
 
+  private enqueue<T>(job: () => Promise<T>): Promise<T> {
+    const result = this.queue.then(job, job);
+    this.queue = result.catch(() => undefined);
+    return result;
+  }
+
   /** Loads a consistent policy snapshot (version + data) and swaps it in atomically. */
-  async reload(): Promise<void> {
+  reload(): Promise<void> {
+    return this.enqueue(() => this.load());
+  }
+
+  private async load(): Promise<void> {
     const loaded = await this.prisma.$transaction(
       async (tx) => {
         const state = await tx.rbacPolicyState.findUnique({
@@ -91,13 +102,19 @@ export class RbacService implements OnModuleInit, OnModuleDestroy {
       const grants = new Map<string, Grant>();
       for (const grant of role.permissions) {
         grants.set(grant.permission.name, {
-          actions:
-            grant.actions.length > 0
-              ? new Set(grant.actions.map((a) => a.action))
-              : null,
+          actions: new Set(grant.actions.map((a) => a.action)),
         });
       }
       roles.set(role.name, grants);
+    }
+
+    // Loads are serialised, so this cannot happen from this instance's own
+    // reloads; it is a backstop: never replace a newer policy with an older one.
+    if (this.snapshot && loaded.version < this.snapshot.version) {
+      this.logger.warn(
+        `Ignoring RBAC policy v${loaded.version}: v${this.snapshot.version} is already loaded`,
+      );
+      return;
     }
 
     this.snapshot = { version: loaded.version, roles, resourceActions };
@@ -110,16 +127,18 @@ export class RbacService implements OnModuleInit, OnModuleDestroy {
   /** Reloads when the persisted version differs from the loaded one. */
   async sync(): Promise<void> {
     try {
-      const state = await this.prisma.rbacPolicyState.findUnique({
-        where: { id: 1 },
-      });
-      const version = state?.version ?? BigInt(0);
+      await this.enqueue(async () => {
+        const state = await this.prisma.rbacPolicyState.findUnique({
+          where: { id: 1 },
+        });
+        const version = state?.version ?? BigInt(0);
 
-      if (!this.snapshot || this.snapshot.version !== version) {
-        await this.reload();
-        return;
-      }
-      this.lastVerifiedAt = Date.now();
+        if (!this.snapshot || this.snapshot.version !== version) {
+          await this.load();
+          return;
+        }
+        this.lastVerifiedAt = Date.now();
+      });
     } catch (error) {
       this.logger.warn(
         `RBAC policy sync failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -149,8 +168,8 @@ export class RbacService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * `permission` is a `resource@action` code from the permission catalog.
-   * A grant without listed actions allows every action that exists for the
-   * resource; otherwise only the listed ones. Unknown actions are denied.
+   * A grant allows exactly its listed actions (none listed = nothing).
+   * Unknown actions are denied.
    */
   async hasPermission(userId: string, permission: string): Promise<boolean> {
     const { resource, action } = splitPermission(permission);
@@ -164,7 +183,7 @@ export class RbacService implements OnModuleInit, OnModuleDestroy {
 
     for (const roleName of roleNames) {
       const grant = snapshot.roles.get(roleName)?.get(resource);
-      if (grant && (grant.actions === null || grant.actions.has(action))) {
+      if (grant?.actions.has(action)) {
         return true;
       }
     }

@@ -42,10 +42,9 @@ const dist = (p) => require(path.join(__dirname, '../../dist/src', p));
 
 const ORIGIN = 'http://localhost:4200';
 
-async function startApp() {
+async function startApp({ overrideModule } = {}) {
   require('reflect-metadata');
   const { Test } = require('@nestjs/testing');
-  const { FastifyAdapter } = require('@nestjs/platform-fastify');
   const { AppModule } = dist('core/app/app.module');
   const { configureApp } = dist('core/app/configure-app');
   const { PrismaService } = dist('core/database/prisma.service');
@@ -67,10 +66,11 @@ async function startApp() {
     await seeder.$disconnect();
   }
 
-  const moduleRef = await Test.createTestingModule({
-    imports: [AppModule],
-  }).compile();
-  const app = moduleRef.createNestApplication(new FastifyAdapter());
+  let builder = Test.createTestingModule({ imports: [AppModule] });
+  if (overrideModule) builder = overrideModule(builder) ?? builder;
+  const moduleRef = await builder.compile();
+  const { createFastifyAdapter } = dist('core/http/create-adapter');
+  const app = moduleRef.createNestApplication(createFastifyAdapter());
   await configureApp(app);
   await app.init();
   await app.getHttpAdapter().getInstance().ready();
@@ -86,7 +86,11 @@ function client(fastify) {
   const cookieHeader = () =>
     [...jar].map(([k, v]) => `${k}=${v}`).join('; ') || undefined;
 
-  async function request(method, url, { json, headers = {}, body, origin = ORIGIN } = {}) {
+  async function request(
+    method,
+    url,
+    { json, headers = {}, body, origin = ORIGIN } = {},
+  ) {
     const h = { ...headers };
     const cookie = cookieHeader();
     if (cookie) h.cookie = cookie;
@@ -107,7 +111,12 @@ function client(fastify) {
     } catch {
       parsed = undefined;
     }
-    return { status: res.statusCode, headers: res.headers, body: parsed, raw: res.rawPayload };
+    return {
+      status: res.statusCode,
+      headers: res.headers,
+      body: parsed,
+      raw: res.rawPayload,
+    };
   }
 
   return {
@@ -150,7 +159,10 @@ async function registerUser(fastify, label = 'user') {
   const res = await c.post('/auth/register', {
     json: { email, password: 'correct-horse-battery-1' },
   });
-  if (res.status !== 201) throw new Error(`register failed: ${res.status} ${JSON.stringify(res.body)}`);
+  if (res.status !== 201)
+    throw new Error(
+      `register failed: ${res.status} ${JSON.stringify(res.body)}`,
+    );
   return { c, email, id: res.body.id };
 }
 
@@ -162,8 +174,40 @@ async function loginAdmin(fastify) {
       password: process.env.BOOTSTRAP_ADMIN_PASSWORD,
     },
   });
-  if (res.status !== 200 && res.status !== 201) throw new Error(`admin login failed: ${res.status}`);
+  if (res.status !== 200 && res.status !== 201)
+    throw new Error(`admin login failed: ${res.status}`);
   return { c, id: res.body.id };
 }
 
-module.exports = { startApp, client, multipart, registerUser, loginAdmin, ORIGIN, dist };
+/**
+ * ConfigModule validates process.env once, when dist/ is first required. A test
+ * that starts several apps with different env drops the cached build output
+ * first so each app re-reads its configuration.
+ */
+function freshModules() {
+  const root = path.join(__dirname, '../../dist') + path.sep;
+  for (const key of Object.keys(require.cache)) {
+    if (key.startsWith(root)) delete require.cache[key];
+  }
+}
+
+/** Stops every @Interval/@Cron so tests drive the workers deterministically. */
+function stopSchedulers(app) {
+  const { SchedulerRegistry } = require('@nestjs/schedule');
+  const registry = app.get(SchedulerRegistry);
+  for (const name of registry.getIntervals()) registry.deleteInterval(name);
+  for (const name of registry.getCronJobs().keys())
+    registry.deleteCronJob(name);
+}
+
+module.exports = {
+  freshModules,
+  stopSchedulers,
+  startApp,
+  client,
+  multipart,
+  registerUser,
+  loginAdmin,
+  ORIGIN,
+  dist,
+};

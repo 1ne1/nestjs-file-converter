@@ -13,6 +13,7 @@ import {
 import Piscina from 'piscina';
 
 import { ConfigService } from '@/core/config/config.service';
+import { ConcurrencyGate } from '@/core/jobs/concurrency-gate';
 
 import type {
   ConversionRequest,
@@ -29,10 +30,19 @@ import type { FileFormat } from './format.types';
 export class WorkerConversionService implements OnModuleDestroy {
   private readonly logger = new Logger(WorkerConversionService.name);
   private readonly pool: Piscina;
+  private readonly gate: ConcurrencyGate;
 
   constructor(private readonly config: ConfigService) {
     const configured = this.config.get('CONVERT_POOL_SIZE');
     const threads = configured > 0 ? configured : defaultPoolSize();
+
+    // The gate, not the pool's queue, bounds the backlog: a request only
+    // reaches the pool when a thread is free, so its deadline measures the
+    // conversion and not the time spent waiting behind other uploads.
+    this.gate = new ConcurrencyGate(
+      threads,
+      this.config.get('CONVERT_QUEUE_LIMIT'),
+    );
 
     this.pool = new Piscina({
       filename: join(__dirname, 'conversion.worker.js'),
@@ -54,6 +64,8 @@ export class WorkerConversionService implements OnModuleDestroy {
     targetFormat: FileFormat,
     buffer: Buffer,
   ): Promise<Buffer> {
+    await this.gate.acquire();
+
     const timeoutMs = this.config.get('CONVERT_TIMEOUT_SECONDS') * 1000;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -69,6 +81,7 @@ export class WorkerConversionService implements OnModuleDestroy {
       throw this.translate(error, controller.signal.aborted);
     } finally {
       clearTimeout(timer);
+      this.gate.release();
     }
 
     if (response.ok) {

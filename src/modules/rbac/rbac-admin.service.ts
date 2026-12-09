@@ -10,7 +10,11 @@ import { PrismaService } from '@/core/database/prisma.service';
 import { Prisma, UserStatus } from '@/generated/prisma/client';
 
 import { AdminInvariantService } from './admin-invariant.service';
-import { CreateGrantDto, UpdateGrantDto } from './dto/grant.dto';
+import {
+  CreateGrantDto,
+  resolveGrantActions,
+  UpdateGrantDto,
+} from './dto/grant.dto';
 import { CreatePermissionDto, UpdatePermissionDto } from './dto/permission.dto';
 import { CreateRoleDto, UpdateRoleDto } from './dto/role.dto';
 import { RbacService } from './rbac.service';
@@ -62,22 +66,28 @@ export class RbacAdminService {
   }
 
   async deleteRole(actorUserId: string, roleId: string) {
-    await this.policyChange(async (tx) => {
-      await this.findRoleOrThrow(tx, roleId);
+    // Deleting a role cascades to its grants and assignments, so it must
+    // serialise with the other admin-removing operations.
+    await this.policyChange(
+      async (tx) => {
+        await this.findRoleOrThrow(tx, roleId);
 
-      const [grantCount, assignmentCount] = await Promise.all([
-        tx.rolePermission.count({ where: { roleId } }),
-        tx.userRole.count({ where: { roleId } }),
-      ]);
+        const [grantCount, assignmentCount] = await Promise.all([
+          tx.rolePermission.count({ where: { roleId } }),
+          tx.userRole.count({ where: { roleId } }),
+        ]);
 
-      if (grantCount > 0 || assignmentCount > 0) {
-        throw new ConflictException(
-          'Role has existing grants or user assignments; remove those first',
-        );
-      }
+        if (grantCount > 0 || assignmentCount > 0) {
+          throw new ConflictException(
+            'Role has existing grants or user assignments; remove those first',
+          );
+        }
 
-      await tx.role.delete({ where: { id: roleId } });
-    }, 'role');
+        await tx.role.delete({ where: { id: roleId } });
+      },
+      'role',
+      { guardAdmins: true },
+    );
     this.audit(actorUserId, 'delete', 'role', roleId);
   }
 
@@ -113,8 +123,9 @@ export class RbacAdminService {
     permissionId: string,
     dto: UpdatePermissionDto,
   ) {
-    // Removing actions can silently narrow every "all actions" grant, so it
-    // must not be able to strip the last administrator.
+    // Grants list their actions explicitly, so adding an action never widens
+    // one. Removing an action that a grant still lists is refused by the
+    // composite FK (409); the admin guard stays as a backstop.
     const permission = await this.policyChange(
       (tx) => this.applyPermissionUpdate(tx, permissionId, dto),
       'permission',
@@ -200,13 +211,17 @@ export class RbacAdminService {
           tx,
           dto.permissionId,
         );
-        assertActionsBelongToPermission(permission, dto.actions);
+        const actions = resolveGrantActions(
+          dto,
+          permission.actions.map((a) => a.action),
+        );
+        assertActionsBelongToPermission(permission, actions);
 
         const created = await tx.rolePermission.create({
           data: { roleId: dto.roleId, permissionId: dto.permissionId },
         });
         await tx.grantAction.createMany({
-          data: dto.actions.map((action) => ({
+          data: actions.map((action) => ({
             grantId: created.id,
             permissionId: dto.permissionId,
             action,
@@ -232,11 +247,15 @@ export class RbacAdminService {
           tx,
           existing.permissionId,
         );
-        assertActionsBelongToPermission(permission, dto.actions);
+        const actions = resolveGrantActions(
+          dto,
+          permission.actions.map((a) => a.action),
+        );
+        assertActionsBelongToPermission(permission, actions);
 
         await tx.grantAction.deleteMany({ where: { grantId } });
         await tx.grantAction.createMany({
-          data: dto.actions.map((action) => ({
+          data: actions.map((action) => ({
             grantId,
             permissionId: existing.permissionId,
             action,

@@ -3,6 +3,7 @@ import {
   ConflictException,
   Injectable,
   Logger,
+  NotFoundException,
 } from '@nestjs/common';
 
 import { ChallengeService } from '@/core/challenge/challenge.service';
@@ -107,14 +108,35 @@ export class UsersService {
     data: UpdateUserFields,
     actorUserId?: string,
   ): Promise<User> {
+    // The "not deleting/deleted" test is part of the UPDATE itself: a check
+    // made earlier (the controller's) can be overtaken by a deletion that
+    // starts in between, and the update would then write ACTIVE/new fields
+    // over a tombstone.
+    const apply = async (db: Pick<Prisma.TransactionClient, 'user'>) => {
+      const { count } = await db.user.updateMany({
+        where: {
+          id,
+          status: { notIn: [UserStatus.DELETING, UserStatus.DELETED] },
+        },
+        data,
+      });
+      if (count === 0) {
+        const exists = await db.user.findUnique({
+          where: { id },
+          select: { id: true },
+        });
+        if (!exists) throw new NotFoundException('User not found');
+        throw new ConflictException('User is deleted or being deleted');
+      }
+      return db.user.findUniqueOrThrow({ where: { id } });
+    };
+
     try {
       // Blocking can remove the last active administrator.
       const user =
         data.status !== undefined && data.status !== UserStatus.ACTIVE
-          ? await this.adminInvariant.guarded((tx) =>
-              tx.user.update({ where: { id }, data }),
-            )
-          : await this.prisma.user.update({ where: { id }, data });
+          ? await this.adminInvariant.guarded((tx) => apply(tx))
+          : await apply(this.prisma);
       this.logger.log(
         `User ${id} updated by ${actorUserId ?? 'system'}: fields [${Object.keys(data).join(', ')}]`,
       );
@@ -146,11 +168,16 @@ export class UsersService {
       userId,
     });
 
-    await this.mail.sendMail({
-      to: newEmail,
-      subject: 'Confirm your new email address',
-      text: `Your confirmation code is ${secret}. It expires in 10 minutes.`,
-    });
+    try {
+      await this.mail.sendMail({
+        to: newEmail,
+        subject: 'Confirm your new email address',
+        text: `Your confirmation code is ${secret}. It expires in 10 minutes.`,
+      });
+    } catch (error) {
+      await this.challenges.discard(challengeId).catch(() => undefined);
+      throw error;
+    }
 
     return { challengeId };
   }
@@ -183,11 +210,16 @@ export class UsersService {
       userId,
     });
 
-    await this.mail.sendMail({
-      to: email,
-      subject: 'Confirm account deletion',
-      text: `Your account deletion confirmation code is ${secret}. It expires in 10 minutes. If you did not request this, ignore this email.`,
-    });
+    try {
+      await this.mail.sendMail({
+        to: email,
+        subject: 'Confirm account deletion',
+        text: `Your account deletion confirmation code is ${secret}. It expires in 10 minutes. If you did not request this, ignore this email.`,
+      });
+    } catch (error) {
+      await this.challenges.discard(challengeId).catch(() => undefined);
+      throw error;
+    }
 
     return { challengeId };
   }
@@ -198,7 +230,27 @@ export class UsersService {
     secret: string,
     idempotencyKey?: string,
   ) {
-    const challenge = await this.challenges.verify(challengeId, secret);
+    // Replay of a confirmation that already succeeded (lost response, retry):
+    // return the original job instead of failing on the consumed challenge.
+    const consumed = await this.challenges.findConsumed(challengeId, secret);
+    if (consumed) {
+      const jobId = (consumed.metadata as { deletionJobId?: string } | null)
+        ?.deletionJobId;
+      if (
+        consumed.purpose === ChallengePurpose.SELF_DELETE &&
+        consumed.userId === userId &&
+        jobId
+      ) {
+        return {
+          job: await this.deletion.getStatus(userId, jobId),
+          created: false,
+          resumed: false,
+        };
+      }
+      throw new BadRequestException('Invalid or expired code');
+    }
+
+    const challenge = await this.challenges.check(challengeId, secret);
 
     if (
       challenge.purpose !== ChallengePurpose.SELF_DELETE ||
@@ -207,7 +259,13 @@ export class UsersService {
       throw new BadRequestException('Invalid or expired code');
     }
 
-    return this.deletion.start(userId, userId, idempotencyKey);
+    // Consume the challenge in the deletion's own transaction: a 409
+    // (last administrator, deletion already running) rolls the consumption
+    // back instead of burning the code, and the job id is recorded on the
+    // challenge so a replay can return it.
+    return this.deletion.start(userId, userId, idempotencyKey, (tx, job) =>
+      this.challenges.consume(tx, challengeId, { deletionJobId: job.id }),
+    );
   }
 
   toSafeProfile(user: User): SafeProfile {

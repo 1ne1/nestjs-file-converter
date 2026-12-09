@@ -27,20 +27,27 @@ function buildRequest(
     fileResolved = true,
   } = overrides;
 
-  const file = fileResolved
-    ? {
+  // Fields follow the file, as they do for a client that appends them last.
+  // eslint-disable-next-line @typescript-eslint/require-await
+  async function* parts() {
+    if (fileResolved) {
+      yield {
+        type: 'file' as const,
         filename,
-        fields,
         file: (async function* () {
           yield await toBuffer();
         })(),
-      }
-    : undefined;
+      };
+    }
+    for (const [fieldname, field] of Object.entries(fields)) {
+      yield { ...(field as object), fieldname };
+    }
+  }
 
   return {
-    file: jest.fn().mockResolvedValue(file),
+    parts,
     user: { id: 'user-1', email: 'user1@example.com' },
-  } as unknown as AuthenticatedRequest & { file: jest.Mock };
+  } as unknown as AuthenticatedRequest;
 }
 
 function buildReply() {
@@ -64,7 +71,7 @@ describe('TransformationController', () => {
       convert: jest.fn().mockResolvedValue(Buffer.from('json-output')),
     };
     config = { get: jest.fn().mockReturnValue(1024 * 1024) };
-    history = { record: jest.fn().mockResolvedValue(undefined) };
+    history = { record: jest.fn().mockResolvedValue(true) };
     rbac = { hasPermission: jest.fn().mockResolvedValue(true) };
 
     controller = new TransformationController(
@@ -176,6 +183,30 @@ describe('TransformationController', () => {
             extension: 'json',
           },
         }),
+      );
+    });
+
+    it('tells the client when a requested save could not be queued', async () => {
+      history.record.mockResolvedValue(false);
+      const withSave = buildRequest({
+        fields: {
+          targetFormat: multipartField('json'),
+          save: multipartField('true'),
+        },
+      });
+      const res = buildReply();
+
+      await controller.convert(withSave as never, res as never);
+
+      expect(res.header).toHaveBeenCalledWith('X-Save-Accepted', 'false');
+    });
+
+    it('sends no X-Save-Accepted header when saving was not requested or worked', async () => {
+      const res = buildReply();
+      await controller.convert(buildRequest() as never, res as never);
+      expect(res.header).not.toHaveBeenCalledWith(
+        'X-Save-Accepted',
+        expect.anything(),
       );
     });
 

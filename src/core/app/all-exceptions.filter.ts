@@ -8,6 +8,8 @@ import {
 } from '@nestjs/common';
 import { HttpAdapterHost } from '@nestjs/core';
 
+import { stripQuery } from '@/core/http/safe-url';
+
 export interface ErrorBody {
   statusCode: number;
   code: string;
@@ -43,8 +45,8 @@ export class AllExceptionsFilter implements ExceptionFilter {
 
     if (status >= 500) {
       this.logger.error(
-        `${httpAdapter.getRequestMethod(request)} ${httpAdapter.getRequestUrl(request)} -> ${status}`,
-        exception instanceof Error ? exception.stack : String(exception),
+        `${httpAdapter.getRequestMethod(request)} ${stripQuery(httpAdapter.getRequestUrl(request))} -> ${status}`,
+        loggableDetail(exception),
       );
     }
 
@@ -152,4 +154,19 @@ function frameworkError(
     };
   }
   return undefined;
+}
+
+/**
+ * Prisma error messages (and so their stacks) embed the query arguments, which
+ * hold emails, hashes and tokens. Log only the error class and code for them.
+ */
+export function loggableDetail(exception: unknown): string {
+  if (exception instanceof Error) {
+    if (exception.name.startsWith('PrismaClient')) {
+      const code = (exception as { code?: unknown }).code;
+      return `${exception.name}${typeof code === 'string' ? ` ${code}` : ''}`;
+    }
+    return exception.stack ?? exception.message;
+  }
+  return String(exception);
 }

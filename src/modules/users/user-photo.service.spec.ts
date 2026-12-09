@@ -38,9 +38,16 @@ describe('UserPhotoService', () => {
       .withMetadata({ exif: { IFD0: { Copyright: 'secret' } } })
       .toBuffer();
 
+  let fresh: { status: UserStatus; photoKey: string | null };
+
   beforeEach(() => {
+    fresh = { status: UserStatus.ACTIVE, photoKey: null };
     prisma = {
-      user: { update: jest.fn().mockResolvedValue({ id: 'u1' }) },
+      user: {
+        update: jest.fn().mockResolvedValue({ id: 'u1' }),
+        findUniqueOrThrow: jest.fn().mockResolvedValue({ id: 'u1' }),
+      },
+      $queryRaw: jest.fn(() => Promise.resolve([fresh])),
       $transaction: jest.fn((fn: (tx: unknown) => unknown) => fn(prisma)),
     };
     storage = {
@@ -110,6 +117,7 @@ describe('UserPhotoService', () => {
 
   describe('replace', () => {
     it('uploads under a private key and queues the old object in the same transaction', async () => {
+      fresh.photoKey = 'avatars/u1/old.webp';
       await service.replace(
         user({ photoKey: 'avatars/u1/old.webp' }),
         await jpeg(),
@@ -126,6 +134,29 @@ describe('UserPhotoService', () => {
         ['avatars/u1/old.webp'],
         prisma,
       );
+    });
+
+    it('queues the key read under the row lock, not a stale one', async () => {
+      fresh.photoKey = 'avatars/u1/fresh.webp';
+      await service.replace(
+        user({ photoKey: 'avatars/u1/stale.webp' }),
+        await jpeg(),
+      );
+      expect(cleanup.enqueue).toHaveBeenCalledWith(
+        ['avatars/u1/fresh.webp'],
+        prisma,
+      );
+    });
+
+    it('404s and queues the upload when the user was deleted meanwhile', async () => {
+      fresh.status = UserStatus.DELETING;
+      await expect(
+        service.replace(user(), await jpeg()),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(prisma.user.update).not.toHaveBeenCalled();
+      expect(cleanup.enqueue).toHaveBeenCalledWith([
+        storage.upload.mock.calls[0][0],
+      ]);
     });
 
     it('does not queue anything when there was no previous photo', async () => {
@@ -158,6 +189,7 @@ describe('UserPhotoService', () => {
 
   describe('remove', () => {
     it('clears the key and queues the object', async () => {
+      fresh.photoKey = 'avatars/u1/a.webp';
       await service.remove(user({ photoKey: 'avatars/u1/a.webp' }));
 
       expect(prisma.user.update).toHaveBeenCalledWith({

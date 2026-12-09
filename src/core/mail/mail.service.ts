@@ -25,6 +25,10 @@ export class MailService {
       host: config.get('SMTP_HOST'),
       port: config.get('SMTP_PORT'),
       secure: config.get('SMTP_SECURE'),
+      connectionTimeout: config.get('SMTP_TIMEOUT_MS'),
+      greetingTimeout: config.get('SMTP_TIMEOUT_MS'),
+      socketTimeout: config.get('SMTP_TIMEOUT_MS'),
+      dnsTimeout: config.get('SMTP_TIMEOUT_MS'),
       auth: user ? { user, pass } : undefined,
     });
   }

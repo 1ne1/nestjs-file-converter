@@ -14,7 +14,7 @@ import { recordConversion } from '@/core/telemetry/metrics';
 import { JwtAuthGuard } from '@/core/auth/jwt-auth.guard';
 import type { AuthenticatedRequest } from '@/core/auth/jwt-auth.guard';
 import {
-  readUploadWithLimit,
+  readMultipartUpload,
   parseOptionalMultipartField,
   parseRequiredMultipartField,
 } from '@/core/http/multipart-field';
@@ -68,23 +68,24 @@ export class ImageTransformationController {
     @Req() req: AuthenticatedRequest,
     @Res({ passthrough: true }) res: FastifyReply,
   ) {
-    const file = await req.file();
-    if (!file) {
+    // The whole body is read before any field is looked at (a field may
+    // arrive after the file, in a later chunk); the file itself is streamed
+    // and capped at the per-format limit.
+    let extFormat!: ImageFormat;
+    const upload = await readMultipartUpload(req, (filename) => {
+      extFormat = detectImageFormatFromFilename(filename);
+      return {
+        maxBytes: this.imageConversion.getSizeLimit(extFormat),
+        describe: extFormat,
+      };
+    });
+    if (!upload) {
       throw new BadRequestException('file is required');
     }
-
-    const extFormat = detectImageFormatFromFilename(file.filename);
-
-    // The upload is read before the other fields (see the file conversion
-    // module for why), streamed and capped at the per-format limit.
-    const buffer = await readUploadWithLimit(
-      file,
-      this.imageConversion.getSizeLimit(extFormat),
-      extFormat,
-    );
+    const { buffer, fields } = upload;
 
     const requestedFormat = parseRequiredMultipartField(
-      file.fields.targetFormat,
+      fields.targetFormat,
       targetImageFormatSchema,
       'targetFormat must be one of: png, jpeg, svg',
     );
@@ -97,28 +98,28 @@ export class ImageTransformationController {
     const targetFormat: RasterFormat = requestedFormat;
 
     const quality = parseOptionalMultipartField(
-      file.fields.quality,
+      fields.quality,
       qualitySchema,
       'quality must be an integer between 1 and 100',
     );
     const width = parseOptionalMultipartField(
-      file.fields.width,
+      fields.width,
       dimensionSchema,
       'width must be a positive integer',
     );
     const height = parseOptionalMultipartField(
-      file.fields.height,
+      fields.height,
       dimensionSchema,
       'height must be a positive integer',
     );
     const background = parseOptionalMultipartField(
-      file.fields.background,
+      fields.background,
       backgroundSchema,
       'background must be a valid CSS color',
     );
     const save =
       parseOptionalMultipartField(
-        file.fields.save,
+        fields.save,
         saveFlagSchema,
         'save must be a boolean',
       ) ?? false;
@@ -173,7 +174,7 @@ export class ImageTransformationController {
       status: 'success',
       durationMs: Date.now() - startedAt,
     });
-    await this.history.record({
+    const recorded = await this.history.record({
       userId: req.user.id,
       type: TransformationType.IMAGE,
       sourceFormat: extFormat,
@@ -189,6 +190,11 @@ export class ImageTransformationController {
           }
         : undefined,
     });
+
+    if (save && !recorded) {
+      // The conversion succeeded but its saved copy could not be queued.
+      res.header('X-Save-Accepted', 'false');
+    }
 
     res.header('Content-Type', CONTENT_TYPES[targetFormat]);
     res.header(

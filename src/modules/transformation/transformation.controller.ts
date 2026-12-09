@@ -16,7 +16,7 @@ import { JwtAuthGuard } from '@/core/auth/jwt-auth.guard';
 import type { AuthenticatedRequest } from '@/core/auth/jwt-auth.guard';
 import { ConfigService } from '@/core/config/config.service';
 import {
-  readUploadWithLimit,
+  readMultipartUpload,
   parseOptionalMultipartField,
   parseRequiredMultipartField,
 } from '@/core/http/multipart-field';
@@ -74,31 +74,31 @@ export class TransformationController {
     @Req() req: AuthenticatedRequest,
     @Res({ passthrough: true }) res: FastifyReply,
   ) {
-    const file = await req.file();
-    if (!file) {
+    // The whole body is read before any field is looked at (a field may
+    // arrive after the file, in a later chunk); the file itself is streamed
+    // and cut off as soon as the per-format limit is hit.
+    let sourceFormat!: FileFormat;
+    const upload = await readMultipartUpload(req, (filename) => {
+      sourceFormat = detectFormatFromFilename(filename);
+      return {
+        maxBytes: this.config.get(SIZE_LIMIT_CONFIG_KEYS[sourceFormat]),
+        describe: sourceFormat,
+      };
+    });
+    if (!upload) {
       throw new BadRequestException('file is required');
     }
-
-    const sourceFormat = detectFormatFromFilename(file.filename);
-
-    // Fields declared after the file part (e.g. targetFormat) aren't populated
-    // on file.fields until the stream is fully drained, so the upload is read
-    // first - streamed, and aborted as soon as the per-format limit is hit.
-    const buffer = await readUploadWithLimit(
-      file,
-      this.config.get(SIZE_LIMIT_CONFIG_KEYS[sourceFormat]),
-      sourceFormat,
-    );
+    const { buffer, fields } = upload;
 
     const targetFormat = parseRequiredMultipartField(
-      file.fields.targetFormat,
+      fields.targetFormat,
       targetFormatSchema,
       'targetFormat must be one of: csv, json, xml, yaml',
     );
 
     const save =
       parseOptionalMultipartField(
-        file.fields.save,
+        fields.save,
         saveFlagSchema,
         'save must be a boolean',
       ) ?? false;
@@ -162,7 +162,7 @@ export class TransformationController {
       status: 'success',
       durationMs: Date.now() - startedAt,
     });
-    await this.history.record({
+    const recorded = await this.history.record({
       userId: req.user.id,
       type: TransformationType.FILE,
       sourceFormat,
@@ -178,6 +178,11 @@ export class TransformationController {
           }
         : undefined,
     });
+
+    if (save && !recorded) {
+      // The conversion succeeded but its saved copy could not be queued.
+      res.header('X-Save-Accepted', 'false');
+    }
 
     res.header('Content-Type', CONTENT_TYPES[targetFormat]);
     res.header(
